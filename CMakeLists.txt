@@ -110,6 +110,7 @@ find_package(rclcpp QUIET)
 find_package(std_msgs QUIET)
 find_package(rosidl_typesupport_cpp QUIET)
 find_package(sp_msgs QUIET)
+find_package(rm_interfaces QUIET)
 # 只有在找到 ROS 环境时才会添加 sentry 和 publish_test
 if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_cpp_FOUND AND sp_msgs_FOUND)
     # 编译 sentry 和 publish_test
@@ -130,6 +131,27 @@ if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_
     target_link_libraries(topic_loop_test ${OpenCV_LIBS} fmt::fmt tools io)
 else()
     message(STATUS "ROS2 environment not found, skipping ROS2-related code.")
+endif()
+
+# COD integration is independent of the legacy sp_msgs navigation interface.
+# sentry_usb_bridge owns the USB serial port; cod_sentry communicates only over ROS 2.
+if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rm_interfaces_FOUND)
+    add_library(cod_ros2 STATIC io/ros2/cod_bridge.cpp)
+    target_include_directories(cod_ros2 PUBLIC ${PROJECT_SOURCE_DIR})
+    target_link_libraries(cod_ros2 Eigen3::Eigen)
+    ament_target_dependencies(cod_ros2 rclcpp std_msgs rm_interfaces)
+
+    add_executable(cod_sentry src/cod_sentry.cpp)
+    target_link_libraries(
+        cod_sentry ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io cod_ros2)
+    ament_target_dependencies(cod_sentry rclcpp std_msgs rm_interfaces)
+
+    add_executable(cod_bridge_test tests/cod_bridge_test.cpp)
+    target_link_libraries(cod_bridge_test cod_ros2)
+    ament_target_dependencies(cod_bridge_test rclcpp std_msgs rm_interfaces)
+    message(STATUS "COD rm_interfaces found, compiling cod_sentry.")
+else()
+    message(STATUS "COD rm_interfaces not found, skipping cod_sentry.")
 endif()
 
 add_executable(probe_detect tests/probe_detect.cpp)

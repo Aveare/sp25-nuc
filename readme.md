@@ -1,5 +1,7 @@
 # 同济大学SuperPower战队25赛季自瞄算法开源
 
+> COD 导航与 STM32 USB 共口接入见 [SP25 接入 COD 自瞄链路](docs/COD_AUTOAIM_INTEGRATION.md)。该入口通过 ROS 2 的 `/autoaim/pose` 与 `/autoaim/target` 通信，不直接占用 STM32 串口。
+
 ## 本项目亮点
 - 无ROS依赖*，新同学无需学习ROS相关知识就能上手自瞄。
 - 完整工作流，包含开发、编译、调试、部署全流程。
