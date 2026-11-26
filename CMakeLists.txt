@@ -131,3 +131,71 @@ if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_
 else()
     message(STATUS "ROS2 environment not found, skipping ROS2-related code.")
 endif()
+
+add_executable(probe_detect tests/probe_detect.cpp)
+target_link_libraries(probe_detect ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
+add_executable(probe_synth tests/probe_synth.cpp)
+target_link_libraries(probe_synth ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
+add_executable(probe_stages tests/probe_stages.cpp)
+target_link_libraries(probe_stages ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+
+add_executable(probe_cls tests/probe_cls.cpp)
+target_link_libraries(probe_cls ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+
+add_executable(probe_stage_live tests/probe_stage_live.cpp)
+target_link_libraries(probe_stage_live ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
+add_executable(probe_bright tests/probe_bright.cpp)
+target_link_libraries(probe_bright ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(preview tests/preview.cpp)
+target_link_libraries(preview ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(probe_why tests/probe_why.cpp)
+target_link_libraries(probe_why ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(align tests/align.cpp)
+target_link_libraries(align ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
+add_executable(probe_grid tests/probe_grid.cpp)
+target_link_libraries(probe_grid ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(probe_e2e tests/probe_e2e.cpp)
+target_link_libraries(probe_e2e ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
+add_executable(check_board tests/check_board.cpp)
+target_link_libraries(check_board ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(capture_calib tests/capture_calib.cpp)
+target_link_libraries(capture_calib ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(probe_grid_detect tests/probe_grid_detect.cpp)
+target_link_libraries(probe_grid_detect ${OpenCV_LIBS} fmt::fmt)
+
+add_executable(probe_crop_search tests/probe_crop_search.cpp)
+target_link_libraries(probe_crop_search ${OpenCV_LIBS} fmt::fmt)
+
+add_executable(capture_calib3 tests/capture_calib3.cpp)
+target_link_libraries(capture_calib3 ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+add_executable(probe_lattice tests/probe_lattice.cpp)
+target_link_libraries(probe_lattice ${OpenCV_LIBS} fmt::fmt)
+add_executable(calibrate_headless tests/calibrate_headless.cpp)
+target_link_libraries(calibrate_headless ${OpenCV_LIBS} fmt::fmt yaml-cpp)
+add_executable(capture_calib4 tests/capture_calib4.cpp)
+target_link_libraries(capture_calib4 ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+add_executable(probe_multiview tests/probe_multiview.cpp)
+target_link_libraries(probe_multiview ${OpenCV_LIBS} fmt::fmt)
+add_executable(probe_flicker tests/probe_flicker.cpp)
+target_link_libraries(probe_flicker ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+add_executable(probe_blobstats tests/probe_blobstats.cpp)
+target_link_libraries(probe_blobstats ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+add_executable(probe_wb tests/probe_wb.cpp)
+target_link_libraries(probe_wb ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(capture_live tests/capture_live.cpp)
+target_link_libraries(capture_live ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+
+add_executable(calibrate_robust tests/calibrate_robust.cpp)
+target_link_libraries(calibrate_robust ${OpenCV_LIBS} fmt::fmt yaml-cpp)

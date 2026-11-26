@@ -33,13 +33,28 @@ Detector::Detector(const std::string & config_path, bool debug)
 std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)
 {
   // 彩色图转灰度图
+  // Color-aware grayscale for the light-bar stage.
+  //
+  // WHY NOT cv::COLOR_BGR2GRAY: BT.601 luma weights red by only 0.114, so a pure
+  // red LED bar (BGR 0,0,255) becomes gray 29 and a real red armor bar lands
+  // around 70-90 -- far below the `threshold` of 150 used by this pipeline.
+  // Red armor was therefore invisible to the traditional detector while blue
+  // (0.299 weight) survived, which is exactly the "camera cannot see the number
+  // plate" symptom.
+  //
+  // Taking the per-pixel MAX over B/G/R keeps the original threshold semantics
+  // for white/bright targets and makes any saturated LED bar (red or blue)
+  // reach ~255, so both team colours are detected by the same code path.
   cv::Mat gray_img;
-  cv::cvtColor(bgr_img, gray_img, cv::COLOR_BGR2GRAY);
-
+  {
+    std::vector<cv::Mat> bgr_ch(3);
+    cv::split(bgr_img, bgr_ch);
+    cv::max(cv::max(bgr_ch[0], bgr_ch[1]), bgr_ch[2], gray_img);
+  }
   // 进行二值化
   cv::Mat binary_img;
   cv::threshold(gray_img, binary_img, threshold_, 255, cv::THRESH_BINARY);
-  cv::imshow("binary_img", binary_img);
+  // cv::imshow("binary_img", binary_img);
 
   // 获取轮廓点
   std::vector<std::vector<cv::Point>> contours;
@@ -380,7 +395,7 @@ void Detector::show_result(
   cv::resize(detection, detection, {}, 0.5, 0.5);     // 显示时缩小图片尺寸
 
   // cv::imshow("threshold", binary_img2);
-  cv::imshow("detection", detection);
+  // cv::imshow("detection", detection);
 }
 
 void Detector::lightbar_points_corrector(Lightbar & lightbar, const cv::Mat & gray_img) const

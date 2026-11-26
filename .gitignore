@@ -1,6 +1,7 @@
 .vscode/
 .github/
 build/
+build*/
 Camera/
 logs/
 assets/img_with_q/
@@ -15,3 +16,13 @@ records_24/
 records_25/
 kernel.errors.txt
 screenlog.0
+
+# NUC-generated calibration captures and audit output
+assets/calib_audit_*/
+assets/img_calib*/
+patterns/
+
+# Local safety copies and editor/experiment backups
+*.bak
+*.bak_*
+*.downloaded

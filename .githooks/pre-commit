@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+if git remote get-url origin >/dev/null 2>&1; then
+  if ! git fetch --quiet --prune origin; then
+    echo "提交已阻止：无法读取 GitHub 远端，请恢复网络后重试。" >&2
+    exit 1
+  fi
+
+  branch=$(git symbolic-ref --quiet --short HEAD || true)
+  if [ -n "$branch" ] && git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    behind=$(git rev-list --count "HEAD..origin/$branch")
+    if [ "$behind" -ne 0 ]; then
+      echo "提交已阻止：本地分支落后 origin/$branch $behind 个提交，请先拉取并处理。" >&2
+      exit 1
+    fi
+  fi
+fi
+
+staged=$(git diff --cached --name-only --diff-filter=ACMRTUXB)
+non_doc=$(printf '%s\n' "$staged" | grep -Ev '^(docs/changes/.*\.md|AGENTS\.md|\.githooks/|scripts/)' || true)
+change_doc=$(printf '%s\n' "$staged" | grep -E '^docs/changes/.*\.md$' || true)
+
+if [ -n "$non_doc" ] && [ -z "$change_doc" ]; then
+  echo "提交已阻止：代码或配置改动必须附带 docs/changes/*.md。" >&2
+  exit 1
+fi

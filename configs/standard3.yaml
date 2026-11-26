@@ -61,10 +61,12 @@ vid_pid: "2bdf:0001"
 #  0  0  1
 R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
-# 重投影误差: 0.1820px
-camera_matrix: [1785.4881526822305, 0, 592.480648, 0, 1785.026019470562, 379.896032, 0, 0, 1]
-distort_coeffs: [-0.076005079619881746, 0.11182817466388446, 0.0005362204787722057, -0.0027546300984895122, 0]
-
+# Intrinsics calibrated 2026-11-19; applied 2026-11-21.
+# 94 of 113 frames; 1280x720; 10x7 circle grid; spacing 40mm; k3 fixed.
+# Reprojection RMS 0.489839px; cross-validation mean 0.478984px.
+# Source: assets/calib_audit_113/final_summary.json
+camera_matrix: [2482.032222468027, 0.0, 589.3198600077603, 0.0, 2483.980911785042, 383.93254947289336, 0.0, 0.0, 1.0]
+distort_coeffs: [-0.025670942438682575, 0.42697542837468305, 0.0029697203083084026, -0.00392211924250271, 0.0]
 # 相机同理想情况的偏角: yaw1.44 pitch-7.28 roll0.96 degree
 # 标定板到世界坐标系原点的水平距离: 1.13 m
 # 标定板同竖直摆放时的偏角: yaw7.61 pitch13.92 roll-0.46 degree

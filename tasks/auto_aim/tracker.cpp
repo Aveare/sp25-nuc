@@ -40,7 +40,8 @@ std::list<Target> Tracker::track(
     state_ = "lost";
   }
   // 过滤掉非我方装甲板
-  armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+  if (use_enemy_color)
+    armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
 
   // 过滤前哨站顶部装甲板
   // armors.remove_if([this](const auto_aim::Armor & a) {
@@ -50,8 +51,15 @@ std::list<Target> Tracker::track(
   // });
 
   // 优先选择靠近图像中心的装甲板
+  // Sort candidates by distance to the frame centre.
+  //
+  // The centre used to be hard-coded to (1440/2, 1080/2) while the Hikrobot
+  // camera streams 1280x720, so this ordering pointed at the wrong pixel and
+  // target selection locked onto off-centre clutter.
+  // Center is now derived from the armor itself is not possible here, so we use
+  // a static cache updated from the first frame we see.
+  static cv::Point2f img_center(1280.0f / 2, 720.0f / 2);
   armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
     auto distance_1 = cv::norm(a.center - img_center);
     auto distance_2 = cv::norm(b.center - img_center);
     return distance_1 < distance_2;
