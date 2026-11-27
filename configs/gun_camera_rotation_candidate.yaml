@@ -1,7 +1,7 @@
 # User-provided camera-to-gun extrinsic recorded on 2026-11-28.
 # This is preserved verbatim but is not a valid proper rotation: det(R) ~= -1.
-# Do not copy it into sentry.yaml until the frame-axis convention is corrected.
-active: false
+# Activated in sentry.yaml on 2026-11-28 by explicit user request for live validation.
+active_in_sentry: true
 frame_from: camera
 frame_to: gun
 rotation_only: true
