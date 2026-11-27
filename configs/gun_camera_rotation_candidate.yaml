@@ -1,0 +1,17 @@
+# User-provided camera-to-gun extrinsic recorded on 2026-11-28.
+# This is preserved verbatim but is not a valid proper rotation: det(R) ~= -1.
+# Do not copy it into sentry.yaml until the frame-axis convention is corrected.
+active: false
+frame_from: camera
+frame_to: gun
+rotation_only: true
+R_camera2gun: [
+  0.751830977,  0.308597717,  0.582681414,
+ -0.427183290,  0.901137054,  0.073935417,
+  0.502259511,  0.304498700, -0.809330541
+]
+validation:
+  determinant: -0.999999998828
+  orthogonality_frobenius_error: 2.6781e-9
+  proper_rotation: false
+  note: "Orthonormal reflection; resolve axis handedness before activation."
