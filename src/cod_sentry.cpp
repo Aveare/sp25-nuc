@@ -70,6 +70,17 @@ int main(int argc, char * argv[])
         continue;
       }
 
+      if (!bridge->full_pose_fresh()) {
+        bridge->send_no_target();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_pose_warning >= 1s) {
+          tools::logger()->warn("[COD] waiting for complete 0x1022 gun pose");
+          last_pose_warning = now;
+        }
+        std::this_thread::sleep_for(10ms);
+        continue;
+      }
+
       const Eigen::Quaterniond q = bridge->imu_at(image_time - 1ms);
       solver.set_R_gimbal2world(q);
       auto armors = yolo.detect(image);

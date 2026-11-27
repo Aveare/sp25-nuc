@@ -30,10 +30,28 @@ namespace io
 class CodBridge : public rclcpp::Node
 {
 public:
+  struct GunKinematics
+  {
+    Eigen::Vector3d small_yaw_axis = Eigen::Vector3d::UnitZ();
+    Eigen::Vector3d pitch_axis = Eigen::Vector3d::UnitY();
+    double small_yaw_sign = 1.0;
+    double pitch_sign = 1.0;
+    double small_yaw_zero_rad = 0.0;
+    double pitch_zero_rad = 0.0;
+    Eigen::Quaterniond q_big_imu_to_small_zero = Eigen::Quaterniond::Identity();
+    Eigen::Quaterniond q_small_to_pitch_zero = Eigen::Quaterniond::Identity();
+    Eigen::Quaterniond q_pitch_to_gun = Eigen::Quaterniond::Identity();
+
+    Eigen::Quaterniond compose(
+      const Eigen::Quaterniond & q_world_big_imu, double small_yaw_rad,
+      double pitch_rad) const;
+  };
+
   CodBridge();
 
   bool wait_for_pose(std::chrono::milliseconds timeout);
   bool pose_fresh(std::chrono::milliseconds max_age = std::chrono::milliseconds(200)) const;
+  bool full_pose_fresh(std::chrono::milliseconds max_age = std::chrono::milliseconds(200)) const;
   Eigen::Quaterniond imu_at(std::chrono::steady_clock::time_point timestamp);
 
   double bullet_speed() const;
@@ -56,6 +74,7 @@ private:
   {
     Eigen::Quaterniond q;
     std::chrono::steady_clock::time_point timestamp;
+    bool full_pose = false;
   };
 
   struct TargetMotion
@@ -92,6 +111,8 @@ private:
   std::vector<int8_t> invincible_enemy_ids_;
   std::vector<int8_t> priority_target_ids_;
   TargetMotion target_motion_;
+  GunKinematics gun_kinematics_;
+  bool last_pose_full_ = false;
 };
 
 }  // namespace io

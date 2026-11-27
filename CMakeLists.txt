@@ -149,6 +149,11 @@ if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rm_interfaces_FOUND
     add_executable(cod_bridge_test tests/cod_bridge_test.cpp)
     target_link_libraries(cod_bridge_test cod_ros2)
     ament_target_dependencies(cod_bridge_test rclcpp std_msgs rm_interfaces)
+
+    add_executable(calibrate_gun_camera calibration/calibrate_gun_camera.cpp)
+    target_link_libraries(
+        calibrate_gun_camera ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io cod_ros2)
+    ament_target_dependencies(calibrate_gun_camera rclcpp std_msgs rm_interfaces)
     message(STATUS "COD rm_interfaces found, compiling cod_sentry.")
 else()
     message(STATUS "COD rm_interfaces not found, skipping cod_sentry.")

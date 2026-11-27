@@ -17,10 +17,57 @@ constexpr double kDegreesPerRadian = 180.0 / kPi;
 constexpr double kMaxAngularRate = 8.0;          // rad/s; below the MCU's 500 deg/s gate
 constexpr double kMaxAngularAcceleration = 100.0;  // rad/s^2
 constexpr size_t kMaxPoseSamples = 256;
+
+Eigen::Vector3d vector_parameter(
+  rclcpp::Node & node, const std::string & name, const std::vector<double> & default_value)
+{
+  const auto value = node.declare_parameter<std::vector<double>>(name, default_value);
+  if (value.size() != 3) throw std::runtime_error(name + " must contain 3 values");
+  Eigen::Vector3d axis(value[0], value[1], value[2]);
+  if (!axis.allFinite() || axis.norm() < 1e-9) throw std::runtime_error(name + " is invalid");
+  return axis.normalized();
+}
+
+Eigen::Quaterniond quaternion_parameter(
+  rclcpp::Node & node, const std::string & name, const std::vector<double> & default_value)
+{
+  const auto value = node.declare_parameter<std::vector<double>>(name, default_value);
+  if (value.size() != 4) throw std::runtime_error(name + " must contain w,x,y,z");
+  Eigen::Quaterniond q(value[0], value[1], value[2], value[3]);
+  if (!q.coeffs().allFinite() || q.norm() < 1e-9) throw std::runtime_error(name + " is invalid");
+  return q.normalized();
+}
 }  // namespace
+
+Eigen::Quaterniond CodBridge::GunKinematics::compose(
+  const Eigen::Quaterniond & q_world_big_imu, double small_yaw_rad, double pitch_rad) const
+{
+  const Eigen::Quaterniond q_small(
+    Eigen::AngleAxisd(small_yaw_sign * (small_yaw_rad - small_yaw_zero_rad), small_yaw_axis));
+  const Eigen::Quaterniond q_pitch(
+    Eigen::AngleAxisd(pitch_sign * (pitch_rad - pitch_zero_rad), pitch_axis));
+  return (q_world_big_imu.normalized() * q_big_imu_to_small_zero * q_small *
+          q_small_to_pitch_zero * q_pitch * q_pitch_to_gun)
+    .normalized();
+}
 
 CodBridge::CodBridge() : Node("sp25_cod_bridge")
 {
+  gun_kinematics_.small_yaw_axis =
+    vector_parameter(*this, "small_yaw_axis", {0.0, 0.0, 1.0});
+  gun_kinematics_.pitch_axis = vector_parameter(*this, "pitch_axis", {0.0, 1.0, 0.0});
+  gun_kinematics_.small_yaw_sign = declare_parameter<double>("small_yaw_sign", 1.0);
+  gun_kinematics_.pitch_sign = declare_parameter<double>("pitch_sign", 1.0);
+  gun_kinematics_.small_yaw_zero_rad =
+    declare_parameter<double>("small_yaw_zero_deg", 0.0) / kDegreesPerRadian;
+  gun_kinematics_.pitch_zero_rad =
+    declare_parameter<double>("pitch_zero_deg", 0.0) / kDegreesPerRadian;
+  gun_kinematics_.q_big_imu_to_small_zero = quaternion_parameter(
+    *this, "q_big_imu_to_small_zero", {1.0, 0.0, 0.0, 0.0});
+  gun_kinematics_.q_small_to_pitch_zero = quaternion_parameter(
+    *this, "q_small_to_pitch_zero", {1.0, 0.0, 0.0, 0.0});
+  gun_kinematics_.q_pitch_to_gun =
+    quaternion_parameter(*this, "q_pitch_to_gun", {1.0, 0.0, 0.0, 0.0});
   target_publisher_ =
     create_publisher<rm_interfaces::msg::AutoAimTarget>("/autoaim/target", rclcpp::QoS(10).reliable());
   target_info_publisher_ =
@@ -73,8 +120,28 @@ void CodBridge::pose_callback(const rm_interfaces::msg::AutoAimPose::SharedPtr m
   const auto sample_time = steady_now -
                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                              std::chrono::duration<double>(sample_age));
-  PoseSample sample{
-    quaternion_from_zxy_degrees(msg->yaw, msg->pitch, msg->roll), sample_time};
+  Eigen::Quaterniond pose_q;
+  bool full_pose = false;
+  if (msg->full_pose) {
+    constexpr uint16_t required = (1u << 0) | (1u << 2) | (1u << 3);
+    if ((msg->valid_flags & required) != required || !std::isfinite(msg->small_yaw) ||
+        !std::isfinite(msg->barrel_pitch)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000, "Rejected incomplete 0x1022 gun pose");
+      return;
+    }
+    const auto & q = msg->big_yaw_quaternion;
+    Eigen::Quaterniond q_world_big(q[0], q[1], q[2], q[3]);
+    if (!q_world_big.coeffs().allFinite() || q_world_big.norm() < 1e-9) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Rejected invalid 0x1022 quaternion");
+      return;
+    }
+    pose_q = gun_kinematics_.compose(q_world_big, msg->small_yaw, msg->barrel_pitch);
+    full_pose = true;
+  } else {
+    pose_q = quaternion_from_zxy_degrees(msg->yaw, msg->pitch, msg->roll);
+  }
+  PoseSample sample{pose_q, sample_time, full_pose};
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -85,11 +152,19 @@ void CodBridge::pose_callback(const rm_interfaces::msg::AutoAimPose::SharedPtr m
     poses_.push_back(sample);
     while (poses_.size() > kMaxPoseSamples) poses_.pop_front();
     last_pose_received_ = steady_now;
+    last_pose_full_ = full_pose;
     bullet_speed_ = msg->projectile_speed;
     mode_ = msg->mode;
     robot_id_ = msg->robot_id;
   }
   pose_condition_.notify_all();
+}
+
+bool CodBridge::full_pose_fresh(std::chrono::milliseconds max_age) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return last_pose_full_ && !poses_.empty() &&
+         std::chrono::steady_clock::now() - last_pose_received_ <= max_age;
 }
 
 bool CodBridge::wait_for_pose(std::chrono::milliseconds timeout)

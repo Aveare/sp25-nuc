@@ -1,0 +1,14 @@
+/**:
+  ros__parameters:
+    # Local joint axes in the preceding link frame. Verify signs on the real gimbal.
+    small_yaw_axis: [0.0, 0.0, 1.0]
+    pitch_axis: [0.0, 1.0, 0.0]
+    small_yaw_sign: 1.0
+    pitch_sign: 1.0
+    small_yaw_zero_deg: 0.0
+    pitch_zero_deg: 0.0
+
+    # Static mount rotations in w,x,y,z order.
+    q_big_imu_to_small_zero: [1.0, 0.0, 0.0, 0.0]
+    q_small_to_pitch_zero: [1.0, 0.0, 0.0, 0.0]
+    q_pitch_to_gun: [1.0, 0.0, 0.0, 0.0]
