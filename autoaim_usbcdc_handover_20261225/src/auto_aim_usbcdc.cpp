@@ -29,22 +29,18 @@
 #include "tools/recorder.hpp"
 #include "tools/yaml.hpp"
 
+#if __has_include("lightbar_pair.hpp")
+#include "lightbar_pair.hpp"
+#else
+#include "src/lightbar_pair.hpp"
+#endif
+
 const std::string keys =
   "{help h usage ? | | 输出命令行参数说明}"
   "{@config-path   | configs/usbcdc.yaml | yaml配置文件路径 }";
 
 using namespace std::chrono_literals;
 
-struct PairRejectStats
-{
-  int angle = 0;
-  int middle = 0;
-  int ratio = 0;
-  int side = 0;
-  int rect = 0;
-  int ydiff = 0;
-  int dup = 0;
-};
 
 struct TimingStats
 {
@@ -70,6 +66,10 @@ struct ViewSnapshot
   uint8_t tx_mode = SP_CMD_IDLE;
   float cmd_yaw = 0;
   float cmd_pitch = 0;
+  float ref_yaw = 0;
+  float ref_pitch = 0;
+  int obs_id = -1;
+  int plan_id = -1;
   double fps = 0;
   double px_dx = 0;
   double px_dy = 0;
@@ -78,180 +78,6 @@ struct ViewSnapshot
   bool use_lightbar_only = true;
   uint64_t seq = 0;
 };
-
-static auto_aim::Color get_lb_color(const cv::Mat & bgr_img, const std::vector<cv::Point> & contour)
-{
-  int red_sum = 0, blue_sum = 0;
-  for (const auto & p : contour) {
-    const auto & pix = bgr_img.at<cv::Vec3b>(p);
-    blue_sum += pix[0];
-    red_sum += pix[2];
-  }
-  return blue_sum > red_sum ? auto_aim::Color::blue : auto_aim::Color::red;
-}
-
-static bool try_make_armor(
-  const auto_aim::Lightbar & left, const auto_aim::Lightbar & right, double max_ar, double max_sr,
-  double max_ang_diff, double max_re, PairRejectStats & stats, auto_aim::Armor & armor,
-  double & score)
-{
-  double angle_diff = std::abs(left.angle - right.angle);
-  if (angle_diff >= max_ang_diff) {
-    stats.angle++;
-    return false;
-  }
-
-  armor = auto_aim::Armor(left, right);
-  if (armor.ratio <= 0.45 || armor.ratio >= max_ar) {
-    stats.ratio++;
-    return false;
-  }
-  if (armor.side_ratio >= max_sr) {
-    stats.side++;
-    return false;
-  }
-  if (armor.rectangular_error >= max_re) {
-    stats.rect++;
-    return false;
-  }
-
-  score = armor.rectangular_error * 4.0 + angle_diff * 4.0 + std::abs(armor.side_ratio - 1.0) * 2.0 +
-          std::abs(armor.ratio - 2.3) * 0.4;
-  return true;
-}
-
-static std::list<auto_aim::Armor> detect_lightbar_pairs(
-  const cv::Mat & img, const cv::Mat & morph_kernel, auto_aim::Color enemy_color, double threshold,
-  double min_lb_len, double max_ar, double max_sr, double max_ang_diff_deg, double max_re_deg,
-  std::vector<auto_aim::Lightbar> & out_lightbars, PairRejectStats & stats)
-{
-  out_lightbars.clear();
-  stats = {};
-
-  std::vector<cv::Mat> bgr_ch(3);
-  cv::split(img, bgr_ch);
-  cv::Mat gray_img, binary_img;
-  cv::max(cv::max(bgr_ch[0], bgr_ch[1]), bgr_ch[2], gray_img);
-  cv::threshold(gray_img, binary_img, threshold, 255, cv::THRESH_BINARY);
-  cv::morphologyEx(binary_img, binary_img, cv::MORPH_OPEN, morph_kernel);
-
-  std::vector<std::vector<cv::Point>> contours;
-  cv::findContours(binary_img, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
-
-  const double max_angle_error = 45.0 * CV_PI / 180.0;
-  const double max_angle_diff = max_ang_diff_deg * CV_PI / 180.0;
-  const double max_re = max_re_deg * CV_PI / 180.0;
-
-  std::size_t lb_id = 0;
-  for (const auto & contour : contours) {
-    auto lb = auto_aim::Lightbar(cv::minAreaRect(contour), lb_id);
-    if (lb.angle_error >= max_angle_error) continue;
-    if (lb.ratio <= 1.5 || lb.ratio >= 20.0) continue;
-    if (lb.length <= min_lb_len) continue;
-    lb.color = get_lb_color(img, contour);
-    if (lb.color != enemy_color) continue;
-    out_lightbars.emplace_back(lb);
-    ++lb_id;
-  }
-
-  std::sort(out_lightbars.begin(), out_lightbars.end(), [](const auto & a, const auto & b) {
-    return a.length > b.length;
-  });
-  std::vector<auto_aim::Lightbar> deduped;
-  for (const auto & lb : out_lightbars) {
-    bool duplicated = false;
-    for (const auto & kept : deduped) {
-      double dist = cv::norm(lb.center - kept.center);
-      if (dist < 0.45 * std::max(lb.length, kept.length) && std::abs(lb.center.x - kept.center.x) < 18.0) {
-        duplicated = true;
-        stats.dup++;
-        break;
-      }
-    }
-    if (!duplicated) deduped.push_back(lb);
-  }
-  std::vector<auto_aim::Lightbar> filtered;
-  for (const auto & lb : deduped) {
-    bool fragment = false;
-    for (const auto & other : deduped) {
-      if (other.length <= lb.length) continue;
-      if (
-        lb.length < 0.55 * other.length && std::abs(lb.center.x - other.center.x) < 28.0 &&
-        std::abs(lb.center.y - other.center.y) < other.length) {
-        fragment = true;
-        stats.dup++;
-        break;
-      }
-    }
-    if (!fragment) filtered.push_back(lb);
-  }
-  out_lightbars.swap(filtered);
-  for (std::size_t i = 0; i < out_lightbars.size(); ++i) out_lightbars[i].id = i;
-
-  std::sort(out_lightbars.begin(), out_lightbars.end(), [](const auto & a, const auto & b) {
-    return a.center.x < b.center.x;
-  });
-
-  struct Candidate
-  {
-    std::size_t l, r;
-    double score;
-    auto_aim::Armor armor;
-  };
-  std::vector<Candidate> cands;
-
-  auto consider_pair = [&](std::size_t i, std::size_t j, bool check_middle) {
-    const auto & left = out_lightbars[i];
-    const auto & right = out_lightbars[j];
-    double avg_len = 0.5 * (left.length + right.length);
-    if (std::abs(left.center.y - right.center.y) > 0.90 * avg_len) {
-      stats.ydiff++;
-      return;
-    }
-    if (check_middle) {
-      for (std::size_t k = i + 1; k < j; ++k) {
-        double y_min = std::min(left.center.y, right.center.y) - 0.6 * avg_len;
-        double y_max = std::max(left.center.y, right.center.y) + 0.6 * avg_len;
-        if (out_lightbars[k].center.y >= y_min && out_lightbars[k].center.y <= y_max &&
-            out_lightbars[k].length >= 0.60 * avg_len) {
-          stats.middle++;
-          return;
-        }
-      }
-    }
-    auto_aim::Armor armor(left, right);
-    double score = 0;
-    if (!try_make_armor(left, right, max_ar, max_sr, max_angle_diff, max_re, stats, armor, score))
-      return;
-    score += std::abs(left.center.y - right.center.y) * 0.05;
-    cands.push_back({i, j, score, armor});
-  };
-
-  // Prefer adjacent lightbars first so two visible plates are less likely to steal each other's bars.
-  for (std::size_t i = 0; i + 1 < out_lightbars.size(); ++i) consider_pair(i, i + 1, false);
-  for (std::size_t i = 0; i < out_lightbars.size(); ++i) {
-    for (std::size_t j = i + 2; j < out_lightbars.size(); ++j) consider_pair(i, j, true);
-  }
-
-  std::sort(cands.begin(), cands.end(), [](const Candidate & a, const Candidate & b) {
-    return a.score < b.score;
-  });
-
-  std::vector<bool> used(out_lightbars.size(), false);
-  std::list<auto_aim::Armor> armors;
-  for (auto & c : cands) {
-    if (used[c.l] || used[c.r]) continue;
-    used[c.l] = used[c.r] = true;
-    auto & a = c.armor;
-    a.type = auto_aim::ArmorType::small;
-    a.name = auto_aim::ArmorName::three;
-    a.priority = auto_aim::ArmorPriority::first;
-    a.confidence = 1.0;
-    a.center_norm = cv::Point2f(a.center.x / img.cols, a.center.y / img.rows);
-    armors.emplace_back(std::move(a));
-  }
-  return armors;
-}
 
 static void draw_debug_view(
   const ViewSnapshot & snap, auto_aim::Solver & solver, const std::string & mode_str)
@@ -297,8 +123,9 @@ static void draw_debug_view(
     const auto & tgt = snap.targets.front();
     auto ekf_x = tgt.ekf_x();
     auto line3 = fmt::format(
-      "EKF r={:.3f}m l={:.3f}m h={:.3f}m z={:.3f}m w={:.2f}rad/s | last_id={} dx={:.1f} dy={:.1f}",
-      ekf_x[8], ekf_x[9], ekf_x[10], ekf_x[4], ekf_x[7], tgt.last_id, snap.px_dx, snap.px_dy);
+      "EKF r={:.3f}m l={:.3f}m h={:.3f}m z={:.3f}m w={:.2f}rad/s | obs={} plan={} dx={:.1f} dy={:.1f}",
+      ekf_x[8], ekf_x[9], ekf_x[10], ekf_x[4], ekf_x[7], snap.obs_id, snap.plan_id, snap.px_dx,
+      snap.px_dy);
     tools::draw_text(show, line3, cv::Point(10, 114), cv::Scalar(255, 255, 0), 0.58, 2);
 
     std::vector<cv::Point3f> center_w{
@@ -341,6 +168,30 @@ static void draw_debug_view(
     double d = std::sqrt(ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2] + ekf_x[4] * ekf_x[4]);
     if (d > 0.3 && d < 12.0) proj_dist = d;
   }
+  if (!snap.targets.empty()) {
+    auto pred = snap.targets.front();
+    double bspd = snap.gs.bullet_speed;
+    if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
+    pred.predict(snap.timing.delay_s + proj_dist / bspd);
+    auto pred_list = pred.armor_xyza_list();
+    for (std::size_t idx = 0; idx < pred_list.size(); ++idx) {
+      const auto & xyza = pred_list[idx];
+      auto pts_f = solver.reproject_armor(xyza.head<3>(), xyza[3], pred.armor_type, pred.name);
+      if (pts_f.size() != 4) continue;
+      std::vector<cv::Point> pts;
+      bool in_view = false;
+      for (const auto & p : pts_f) {
+        pts.emplace_back(cv::Point(cvRound(p.x), cvRound(p.y)));
+        if (p.x >= -200 && p.x < show.cols + 200 && p.y >= -200 && p.y < show.rows + 200)
+          in_view = true;
+      }
+      if (!in_view) continue;
+      cv::polylines(show, pts, true, cv::Scalar(255, 0, 255), 2);
+      tools::draw_text(
+        show, fmt::format("P{}", idx), cv::Point(pts[0].x, std::max(20, pts[0].y - 6)),
+        cv::Scalar(255, 0, 255), 0.55, 2);
+    }
+  }
   auto yaw_pitch_to_world = [&](double y, double p, double dist) {
     return cv::Point3f(
       static_cast<float>(dist * std::cos(p) * std::cos(y)),
@@ -361,6 +212,17 @@ static void draw_debug_view(
     }
 
     if (snap.tx_mode != SP_CMD_IDLE) {
+      std::vector<cv::Point3f> ref_w{yaw_pitch_to_world(snap.ref_yaw, snap.ref_pitch, proj_dist)};
+      auto ref_px = solver.world2pixel(ref_w);
+      if (
+        !ref_px.empty() && ref_px[0].x >= 0 && ref_px[0].x < show.cols && ref_px[0].y >= 0 &&
+        ref_px[0].y < show.rows) {
+        cv::drawMarker(show, ref_px[0], cv::Scalar(0, 255, 255), cv::MARKER_TILTED_CROSS, 16, 2);
+        tools::draw_text(
+          show, "REF", cv::Point(cvRound(ref_px[0].x) + 10, cvRound(ref_px[0].y) + 16),
+          cv::Scalar(0, 255, 255), 0.5, 2);
+      }
+
       std::vector<cv::Point3f> aim_w{yaw_pitch_to_world(snap.cmd_yaw, snap.cmd_pitch, proj_dist)};
       auto aim_px = solver.world2pixel(aim_w);
       if (
@@ -423,8 +285,14 @@ int main(int argc, char * argv[])
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
-  tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
-  target_queue.push(std::nullopt);
+  struct TimedTarget
+  {
+    std::optional<auto_aim::Target> target;
+    std::chrono::steady_clock::time_point t{};
+    uint64_t seq = 0;
+  };
+  tools::ThreadSafeQueue<TimedTarget, true> target_queue(1);
+  target_queue.push(TimedTarget{});
 
   cv::Mat morph_kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
 
@@ -434,6 +302,9 @@ int main(int argc, char * argv[])
   std::atomic<uint8_t> last_tx_mode{SP_CMD_IDLE};
   std::atomic<float> last_cmd_yaw{0.0f};
   std::atomic<float> last_cmd_pitch{0.0f};
+  std::atomic<float> last_ref_yaw{0.0f};
+  std::atomic<float> last_ref_pitch{0.0f};
+  std::atomic<int> last_plan_id{-1};
   std::atomic<double> applied_delay_s{0.0};
   std::atomic<double> last_e2e_ms{0.0};
   std::atomic<int64_t> last_image_ns{0};
@@ -447,14 +318,36 @@ int main(int argc, char * argv[])
     lb_min_len, lb_max_ar, lb_max_sr, lb_max_ad, lb_max_re);
 
   auto plan_thread = std::thread([&]() {
+    double sent_pitch = 0.0;
+    bool have_sent_pitch = false;
+    uint64_t last_plan_seq = 0;
     while (!quit) {
       if (!target_queue.empty() && mode == io::GimbalMode::AUTO_AIM) {
+        auto item = target_queue.front();
+        if (!item.target.has_value()) {
+          planner.reset();
+          have_sent_pitch = false;
+          last_tx_mode.store(SP_CMD_IDLE);
+          last_plan_id.store(-1);
+          gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+          std::this_thread::sleep_for(10ms);
+          continue;
+        }
+
+        const double age_s = tools::delta_time(std::chrono::steady_clock::now(), item.t);
+        if (age_s > 0.12) {
+          planner.reset();
+          have_sent_pitch = false;
+          last_tx_mode.store(SP_CMD_IDLE);
+          std::this_thread::sleep_for(10ms);
+          continue;
+        }
+
         double delay = applied_delay_s.load();
         planner.set_delay_times(delay, delay);
 
-        auto target = target_queue.front();
         auto gs = gimbal.state();
-        auto plan = planner.plan(target, gs.bullet_speed);
+        auto plan = planner.plan(item.target, gs.bullet_speed);
 
         io::VisionToGimbal cmd{};
         cmd.head[0] = 'S';
@@ -462,42 +355,46 @@ int main(int argc, char * argv[])
         bool fire = false;
         if (!plan.control) {
           cmd.mode = SP_CMD_IDLE;
+          planner.reset();
+          have_sent_pitch = false;
         } else if (small_yaw_only) {
           cmd.mode = fire ? SP_CMD_SMALL_YAW_FIRE : SP_CMD_SMALL_YAW_ONLY;
         } else {
           cmd.mode = fire ? SP_CMD_CTRL_FIRE : SP_CMD_CTRL_NO_FIRE;
         }
-        cmd.yaw = plan.yaw;
+        cmd.yaw = plan.target_yaw;
         cmd.yaw_vel = plan.yaw_vel;
         cmd.yaw_acc = plan.yaw_acc;
-        static double sent_pitch = 0.0;
-        static bool have_sent_pitch = false;
-        double pitch_cmd = plan.pitch;
+        double pitch_cmd = plan.target_pitch;
+        double pitch_vel = plan.pitch_vel;
         if (have_sent_pitch) {
           const double max_step = 0.035;
           pitch_cmd = sent_pitch + std::clamp(pitch_cmd - sent_pitch, -max_step, max_step);
+          pitch_vel = (pitch_cmd - sent_pitch) / 0.01;
         }
         sent_pitch = pitch_cmd;
-        have_sent_pitch = true;
+        have_sent_pitch = plan.control;
         cmd.pitch = static_cast<float>(pitch_cmd);
-        cmd.pitch_vel = plan.pitch_vel;
+        cmd.pitch_vel = static_cast<float>(pitch_vel);
         cmd.pitch_acc = plan.pitch_acc;
         gimbal.send(cmd);
 
         last_tx_mode.store(cmd.mode);
-        last_cmd_yaw.store(plan.yaw);
+        last_cmd_yaw.store(plan.target_yaw);
         last_cmd_pitch.store(static_cast<float>(pitch_cmd));
+        last_ref_yaw.store(plan.ref_yaw);
+        last_ref_pitch.store(plan.ref_pitch);
+        last_plan_id.store(plan.aim_id);
+        last_plan_seq = item.seq;
 
-        auto image_ns = last_image_ns.load();
-        if (image_ns > 0) {
-          auto image_tp = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(image_ns));
-          last_e2e_ms.store(tools::delta_time(std::chrono::steady_clock::now(), image_tp) * 1e3);
-        }
-
+        last_e2e_ms.store(tools::delta_time(std::chrono::steady_clock::now(), item.t) * 1e3);
         std::this_thread::sleep_for(10ms);
       } else {
+        planner.reset();
+        have_sent_pitch = false;
         last_tx_mode.store(SP_CMD_IDLE);
-        std::this_thread::sleep_for(200ms);
+        last_plan_id.store(-1);
+        std::this_thread::sleep_for(20ms);
       }
     }
   });
@@ -547,71 +444,56 @@ int main(int argc, char * argv[])
     }
     auto after_detect = std::chrono::steady_clock::now();
 
+    static uint64_t frame_seq = 0;
+    ++frame_seq;
     if (mode.load() == io::GimbalMode::AUTO_AIM) {
       targets = tracker.track(armors, t);
-      if (!targets.empty())
-        target_queue.push(targets.front());
-      else
-        target_queue.push(std::nullopt);
+      TimedTarget item;
+      item.t = t;
+      item.seq = frame_seq;
+      if (!targets.empty()) item.target = targets.front();
+      target_queue.push(item);
     } else {
+      target_queue.clear();
+      target_queue.push(TimedTarget{});
       gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
     }
     auto after_track = std::chrono::steady_clock::now();
 
-    double px_err = last_px_err;
-    double px_dx = last_px_dx;
-    double px_dy = last_px_dy;
-    frame_index++;
-    if (frame_index % 5 == 0) {
-      px_err = -1.0;
-      px_dx = 0.0;
-      px_dy = 0.0;
-      if (!targets.empty() && !armors.empty()) {
-        auto xyza_list = targets.front().armor_xyza_list();
-        double sum = 0.0;
-        double sum_dx = 0.0;
-        double sum_dy = 0.0;
-        int n = 0;
-        for (const auto & armor : armors) {
+    double px_err = -1.0;
+    double px_dx = 0.0;
+    double px_dy = 0.0;
+    int obs_id = targets.empty() ? -1 : targets.front().last_id;
+    if (!targets.empty() && !armors.empty() && obs_id >= 0) {
+      auto xyza_list = targets.front().armor_xyza_list();
+      if (obs_id < static_cast<int>(xyza_list.size())) {
+        const auto & xyza = xyza_list[obs_id];
+        auto pts = solver.reproject_armor(
+          xyza.head<3>(), xyza[3], targets.front().armor_type, targets.front().name);
+        if (pts.size() == 4) {
+          cv::Point2f model_c(0.f, 0.f);
+          for (const auto & p : pts) model_c += p;
+          model_c *= 0.25f;
           double best = 1e9;
-          cv::Point2f best_c(0.f, 0.f);
-          for (const auto & xyza : xyza_list) {
-            auto pts = solver.reproject_armor(
-              xyza.head<3>(), xyza[3], targets.front().armor_type, targets.front().name);
-            if (pts.size() != 4) continue;
-            cv::Point2f model_c(0.f, 0.f);
-            for (const auto & p : pts) model_c += p;
-            model_c *= 0.25f;
+          const auto_aim::Armor * matched = nullptr;
+          for (const auto & armor : armors) {
             double dist = cv::norm(armor.center - model_c);
             if (dist < best) {
               best = dist;
-              best_c = model_c;
+              matched = &armor;
             }
           }
-          if (best < 1e8) {
-            sum += best;
-            sum_dx += best_c.x - armor.center.x;
-            sum_dy += best_c.y - armor.center.y;
-            n++;
+          if (matched != nullptr) {
+            px_dx = model_c.x - matched->center.x;
+            px_dy = model_c.y - matched->center.y;
+            px_err = best;
           }
         }
-        if (n > 0) {
-          px_err = sum / n;
-          px_dx = sum_dx / n;
-          px_dy = sum_dy / n;
-        }
       }
-      last_px_err = px_err;
-      last_px_dx = px_dx;
-      last_px_dy = px_dy;
-    } else if (targets.empty() || armors.empty()) {
-      px_err = -1.0;
-      px_dx = 0.0;
-      px_dy = 0.0;
-      last_px_err = px_err;
-      last_px_dx = px_dx;
-      last_px_dy = px_dy;
     }
+    last_px_err = px_err;
+    last_px_dx = px_dx;
+    last_px_dy = px_dy;
 
     double e2e_ms = last_e2e_ms.load();
     if (e2e_ms > 0.0) smooth_e2e_ms = (smooth_e2e_ms == 0.0) ? e2e_ms : 0.9 * smooth_e2e_ms + 0.1 * e2e_ms;
@@ -654,8 +536,13 @@ int main(int argc, char * argv[])
       snap.tx_mode = last_tx_mode.load();
       snap.cmd_yaw = last_cmd_yaw.load();
       snap.cmd_pitch = last_cmd_pitch.load();
+      snap.ref_yaw = last_ref_yaw.load();
+      snap.ref_pitch = last_ref_pitch.load();
+      snap.obs_id = obs_id;
+      snap.plan_id = last_plan_id.load();
       snap.px_dx = px_dx;
       snap.px_dy = px_dy;
+      snap.seq = frame_seq;
       draw_debug_view(snap, solver, gimbal.str(snap.mode));
       last_draw_ms = tools::delta_time(std::chrono::steady_clock::now(), draw_start) * 1e3;
       if (cv::waitKey(1) == 'q') break;

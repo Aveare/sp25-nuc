@@ -93,6 +93,7 @@ struct Armor
   ArmorName name;
   ArmorPriority priority;
   int class_id;
+  int id = -1;  // associated model plate id, -1 if unset
   cv::Rect box;
   cv::Mat pattern;
   double confidence;

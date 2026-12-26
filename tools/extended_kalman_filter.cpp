@@ -47,24 +47,25 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract)
 {
   Eigen::VectorXd x_prior = x;
-  Eigen::MatrixXd K = P * H.transpose() * (H * P * H.transpose() + R).inverse();
+  Eigen::MatrixXd P_prior = P;
+  Eigen::VectorXd residual = z_subtract(z, h(x_prior));
+  Eigen::MatrixXd S = H * P_prior * H.transpose() + R;
+  double nis = residual.transpose() * S.inverse() * residual;
+  Eigen::MatrixXd K = P_prior * H.transpose() * S.inverse();
 
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
-  P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
+  P = (I - K * H) * P_prior * (I - K * H).transpose() + K * R * K.transpose();
 
-  x = x_add(x, K * z_subtract(z, h(x)));
+  x = x_add(x, K * residual);
 
-  /// 卡方检验
-  Eigen::VectorXd residual = z_subtract(z, h(x));
-  // 新增检验
-  Eigen::MatrixXd S = H * P * H.transpose() + R;
-  double nis = residual.transpose() * S.inverse() * residual;
-  double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
+  /// 卡方检验：NIS 使用预测先验，NEES 使用本次状态修正
+  Eigen::VectorXd dx = x - x_prior;
+  double nees = dx.transpose() * P_prior.inverse() * dx;
 
-  // 卡方检验阈值（自由度=4，取置信水平95%）
-  constexpr double nis_threshold = 0.711;
-  constexpr double nees_threshold = 0.711;
+  // 卡方检验阈值（NIS 自由度=4，NEES 自由度=状态维数，取置信水平95%）
+  constexpr double nis_threshold = 9.4877;
+  const double nees_threshold = (x.rows() >= 11) ? 19.675 : 9.4877;
 
   if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
   if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;

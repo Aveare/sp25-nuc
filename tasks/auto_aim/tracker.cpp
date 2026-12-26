@@ -305,21 +305,27 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
     solver_.solve(armor);
 
-    double best_dist = 1e9;
-    double best_yaw = 1e9;
-    for (const auto & xyza : predicted) {
-      Eigen::Vector3d plate = xyza.head<3>();
-      best_dist = std::min(best_dist, (armor.xyz_in_world - plate).norm());
-      best_yaw = std::min(
-        best_yaw, std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])));
+    int best_id = -1;
+    double best_cost = 1e9;
+    for (int id = 0; id < static_cast<int>(predicted.size()); ++id) {
+      const auto & xyza = predicted[id];
+      const double dist = (armor.xyz_in_world - xyza.head<3>()).norm();
+      const double yaw = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3]));
+      if (dist > 0.28 || yaw > 0.90) continue;
+      const double cost = dist + 0.15 * yaw;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best_id = id;
+      }
     }
 
-    // Reject detections that cannot belong to the predicted vehicle model.
-    if (best_dist > 0.28 || best_yaw > 0.90) {
+    // Reject detections that cannot belong to one predicted plate.
+    if (best_id < 0) {
       outlier_reject_count_++;
       continue;
     }
 
+    armor.id = best_id;
     gated.push_back(&armor);
   }
 
@@ -331,13 +337,14 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
     Armor * higher = gated[0]->xyz_in_world[2] >= gated[1]->xyz_in_world[2] ? gated[0] : gated[1];
     Armor * lower = higher == gated[0] ? gated[1] : gated[0];
     const int high_parity = order > 0 ? 1 : 0;
-    target_.update(*higher, high_parity);
-    target_.update(*lower, 1 - high_parity);
-    accepted = 2;
+    if (target_.update(*higher, high_parity, higher->id)) accepted++;
+    else outlier_reject_count_++;
+    if (target_.update(*lower, 1 - high_parity, lower->id)) accepted++;
+    else outlier_reject_count_++;
   } else {
     for (auto * armor : gated) {
-      target_.update(*armor);
-      accepted++;
+      if (target_.update(*armor, -1, armor->id)) accepted++;
+      else outlier_reject_count_++;
     }
   }
 

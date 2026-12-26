@@ -1,6 +1,7 @@
 #include "target.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 #include "tools/logger.hpp"
@@ -148,11 +149,16 @@ void Target::begin_observation_batch()
   used_ids_.assign(std::max(armor_num_, 0), 0);
 }
 
-void Target::update(const Armor & armor) { update(armor, -1); }
+bool Target::update(const Armor & armor) { return update(armor, -1, -1); }
 
 int Target::height_order() const { return height_order_; }
 
-void Target::update(const Armor & armor, int required_parity)
+bool Target::update(const Armor & armor, int required_parity)
+{
+  return update(armor, required_parity, -1);
+}
+
+bool Target::update(const Armor & armor, int required_parity, int forced_id)
 {
   // 装甲板匹配
   int id = -1;
@@ -190,18 +196,27 @@ void Target::update(const Armor & armor, int required_parity)
     }
   };
 
-  // 取前3个distance最小的装甲板。同一帧里每块模型板只接受一次观测，
-  // 避免高低两块板抢同一个编号，把 z/h 来回拉扯。
-  const int candidate_count = std::min(3, armor_num_);
-  for (int i = 0; i < candidate_count; i++) {
-    consider(xyza_i_list[i].second, xyza_i_list[i].first);
-  }
-  if (id < 0) {
-    for (int i = 0; i < armor_num_; i++) {
+  if (forced_id >= 0) {
+    if (forced_id >= armor_num_ || used_ids_[forced_id]) return false;
+    if (required_parity == 0 && (forced_id % 2) != 0) return false;
+    if (required_parity == 1 && (forced_id % 2) == 0) return false;
+    id = forced_id;
+  } else {
+    // 取前3个distance最小的装甲板。同一帧里每块模型板只接受一次观测，
+    // 避免高低两块板抢同一个编号，把 z/h 来回拉扯。
+    const int candidate_count = std::min(3, armor_num_);
+    for (int i = 0; i < candidate_count; i++) {
       consider(xyza_i_list[i].second, xyza_i_list[i].first);
     }
+    if (id < 0) {
+      for (int i = 0; i < armor_num_; i++) {
+        consider(xyza_i_list[i].second, xyza_i_list[i].first);
+      }
+    }
   }
-  if (id < 0) return;
+  if (id < 0) return false;
+
+  if (!update_ypda(armor, id)) return false;
 
   used_ids_[id] = 1;
 
@@ -217,11 +232,10 @@ void Target::update(const Armor & armor, int required_parity)
 
   last_id = id;
   update_count_++;
-
-  update_ypda(armor, id);
+  return true;
 }
 
-void Target::update_ypda(const Armor & armor, int id)
+bool Target::update_ypda(const Armor & armor, int id)
 {
   //观测jacobi
   Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
@@ -259,7 +273,21 @@ void Target::update_ypda(const Armor & armor, int id)
   const Eigen::VectorXd & ypr = armor.ypr_in_world;
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
 
+  const Eigen::VectorXd prior_x = ekf_.x;
+  const Eigen::MatrixXd prior_P = ekf_.P;
+  const Eigen::VectorXd innov = z_subtract(z, h(prior_x));
+  const Eigen::MatrixXd S = H * prior_P * H.transpose() + R;
+  const double nis = innov.transpose() * S.inverse() * innov;
+  constexpr double nis_threshold = 9.4877;  // chi-square 4 DoF, 95%
+  if (!std::isfinite(nis) || nis > nis_threshold) {
+    ekf_.last_nis = nis;
+    ekf_.data["nis"] = nis;
+    ekf_.data["nis_fail"] = 1;
+    return false;
+  }
+
   ekf_.update(z, H, R, h, z_subtract);
+  return true;
 }
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }

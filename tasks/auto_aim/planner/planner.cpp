@@ -28,11 +28,11 @@ Planner::Planner(const std::string & config_path)
   setup_pitch_solver(config_path);
 }
 
-Eigen::Vector4d Planner::select_aim_armor(const Target & target) const
+int Planner::select_aim_armor_id(const Target & target) const
 {
   const auto xyza_list = target.armor_xyza_list();
-  if (xyza_list.empty()) return Eigen::Vector4d::Zero();
-  if (!target.jumped) return xyza_list.front();
+  if (xyza_list.empty()) return -1;
+  if (!target.jumped) return 0;
 
   const Eigen::VectorXd ekf_x = target.ekf_x();
   const double center_yaw = std::atan2(ekf_x[2], ekf_x[0]);
@@ -74,17 +74,43 @@ Eigen::Vector4d Planner::select_aim_armor(const Target & target) const
     }
   }
 
-  if (best_cost < 1e9) return xyza_list[best_id];
-  if (incoming_id >= 0) return xyza_list[incoming_id];
-
-  for (int i = 0; i < static_cast<int>(xyza_list.size()); i++) {
-    const double abs_delta = std::abs(tools::limit_rad(xyza_list[i][3] - center_yaw));
-    if (abs_delta < best_cost) {
-      best_cost = abs_delta;
-      best_id = i;
+  int chosen = best_id;
+  if (best_cost >= 1e9) {
+    if (incoming_id >= 0) chosen = incoming_id;
+    else {
+      for (int i = 0; i < static_cast<int>(xyza_list.size()); i++) {
+        const double abs_delta = std::abs(tools::limit_rad(xyza_list[i][3] - center_yaw));
+        if (abs_delta < best_cost) {
+          best_cost = abs_delta;
+          best_id = i;
+        }
+      }
+      chosen = best_id;
     }
   }
-  return xyza_list[best_id];
+
+  // Keep the previous plate while it is still inside the leaving window so a
+  // single noisy frame cannot jump the reference onto the next plate and back.
+  if (last_aim_id_ >= 0 && last_aim_id_ < static_cast<int>(xyza_list.size()) && chosen != last_aim_id_) {
+    const double last_delta = tools::limit_rad(xyza_list[last_aim_id_][3] - center_yaw);
+    const bool last_leaving =
+      (yaw_rate > 0.0 && last_delta > leaving_angle_) ||
+      (yaw_rate < 0.0 && last_delta < -leaving_angle_);
+    if (!last_leaving && std::abs(last_delta) <= coming_angle_) chosen = last_aim_id_;
+  }
+  return chosen;
+}
+
+Eigen::Vector4d Planner::armor_by_id(const Target & target, int id) const
+{
+  const auto xyza_list = target.armor_xyza_list();
+  if (id < 0 || id >= static_cast<int>(xyza_list.size())) return Eigen::Vector4d::Zero();
+  return xyza_list[id];
+}
+
+Eigen::Vector4d Planner::select_aim_armor(const Target & target) const
+{
+  return armor_by_id(target, select_aim_armor_id(target));
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
@@ -95,11 +121,13 @@ Plan Planner::plan(Target target, double bullet_speed)
   }
 
   // 1. Predict fly_time
-  const Eigen::Vector4d aim_armor = select_aim_armor(target);
+  locked_aim_id_ = select_aim_armor_id(target);
+  const Eigen::Vector4d aim_armor = armor_by_id(target, locked_aim_id_);
   Eigen::Vector3d xyz = aim_armor.head<3>();
   auto min_dist = xyz.head<2>().norm();
   auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
   target.predict(bullet_traj.fly_time);
+  locked_aim_id_ = select_aim_armor_id(target);
 
   // 2. Get trajectory
   double yaw0;
@@ -140,6 +168,10 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
+  plan.aim_id = locked_aim_id_;
+  plan.ref_yaw = plan.target_yaw;
+  plan.ref_pitch = plan.target_pitch;
+  last_aim_id_ = locked_aim_id_;
 
   auto shoot_offset_ = 2;
   plan.fire =
@@ -154,6 +186,12 @@ void Planner::set_delay_times(double low_speed_delay_time, double high_speed_del
 {
   low_speed_delay_time_ = low_speed_delay_time;
   high_speed_delay_time_ = high_speed_delay_time;
+}
+
+void Planner::reset()
+{
+  locked_aim_id_ = -1;
+  last_aim_id_ = -1;
 }
 
 Plan Planner::plan(std::optional<Target> target, double bullet_speed)
@@ -218,7 +256,8 @@ void Planner::setup_pitch_solver(const std::string & config_path)
 
 Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_speed)
 {
-  const Eigen::Vector4d aim_armor = select_aim_armor(target);
+  const int aim_id = locked_aim_id_ >= 0 ? locked_aim_id_ : select_aim_armor_id(target);
+  const Eigen::Vector4d aim_armor = armor_by_id(target, aim_id);
   Eigen::Vector3d xyz = aim_armor.head<3>();
   double yaw = aim_armor[3];
   auto min_dist = xyz.head<2>().norm();
