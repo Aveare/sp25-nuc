@@ -1,5 +1,6 @@
 #include "target.hpp"
 
+#include <algorithm>
 #include <numeric>
 
 #include "tools/logger.hpp"
@@ -19,7 +20,8 @@ Target::Target(
   t_(t),
   is_switch_(false),
   is_converged_(false),
-  switch_count_(0)
+  switch_count_(0),
+  used_ids_(armor_num, 0)
 {
   auto r = radius;
   priority = armor.priority;
@@ -49,7 +51,7 @@ Target::Target(
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
 }
 
-Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
+Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4), used_ids_(4, 0)
 {
   Eigen::VectorXd x0{{x, 0, 0, 0, 0, 0, 0, vyaw, radius, 0, h}};
   Eigen::VectorXd P0_dig{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
@@ -101,6 +103,9 @@ void Target::predict(double dt)
     v1 = 100;  // 加速度方差
     v2 = 400;  // 角加速度方差
   }
+  // Ground vehicles keep a nearly constant height. A smaller vertical process
+  // noise stops staggered-plate pitch noise from walking the model up and down.
+  const double v_vert = (name == ArmorName::outpost) ? 4.0 : 12.0;
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
   auto c = dt * dt;
@@ -111,8 +116,8 @@ void Target::predict(double dt)
     {b * v1, c * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0},
     {     0,      0, a * v1, b * v1,      0,      0,      0,      0, 0, 0, 0},
     {     0,      0, b * v1, c * v1,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0, a * v1, b * v1,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0, b * v1, c * v1,      0,      0, 0, 0, 0},
+    {     0,      0,      0,      0, a * v_vert, b * v_vert,      0,      0, 0, 0, 0},
+    {     0,      0,      0,      0, b * v_vert, c * v_vert,      0,      0, 0, 0, 0},
     {     0,      0,      0,      0,      0,      0, a * v2, b * v2, 0, 0, 0},
     {     0,      0,      0,      0,      0,      0, b * v2, c * v2, 0, 0, 0},
     {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0},
@@ -133,12 +138,24 @@ void Target::predict(double dt)
     this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
 
   ekf_.predict(F, Q, f);
+  // A ground vehicle does not climb. Unbounded vz was walking z, and the
+  // reprojected boxes, up and down between frames.
+  ekf_.x[5] = std::clamp(ekf_.x[5], -0.06, 0.06);
 }
 
-void Target::update(const Armor & armor)
+void Target::begin_observation_batch()
+{
+  used_ids_.assign(std::max(armor_num_, 0), 0);
+}
+
+void Target::update(const Armor & armor) { update(armor, -1); }
+
+int Target::height_order() const { return height_order_; }
+
+void Target::update(const Armor & armor, int required_parity)
 {
   // 装甲板匹配
-  int id;
+  int id = -1;
   auto min_angle_error = 1e10;
   const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
 
@@ -155,18 +172,38 @@ void Target::update(const Armor & armor)
       return ypd1[2] < ypd2[2];
     });
 
-  // 取前3个distance最小的装甲板
-  for (int i = 0; i < 3; i++) {
-    const auto & xyza = xyza_i_list[i].first;
+  if (used_ids_.size() != static_cast<std::size_t>(armor_num_)) {
+    used_ids_.assign(std::max(armor_num_, 0), 0);
+  }
+
+  auto consider = [&](int cand, const Eigen::Vector4d & xyza) {
+    if (cand < 0 || cand >= armor_num_) return;
+    if (used_ids_[cand]) return;
+    if (required_parity == 0 && (cand % 2) != 0) return;
+    if (required_parity == 1 && (cand % 2) == 0) return;
     Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
     auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
                        std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0]));
-
-    if (std::abs(angle_error) < std::abs(min_angle_error)) {
-      id = xyza_i_list[i].second;
+    if (angle_error < min_angle_error) {
+      id = cand;
       min_angle_error = angle_error;
     }
+  };
+
+  // 取前3个distance最小的装甲板。同一帧里每块模型板只接受一次观测，
+  // 避免高低两块板抢同一个编号，把 z/h 来回拉扯。
+  const int candidate_count = std::min(3, armor_num_);
+  for (int i = 0; i < candidate_count; i++) {
+    consider(xyza_i_list[i].second, xyza_i_list[i].first);
   }
+  if (id < 0) {
+    for (int i = 0; i < armor_num_; i++) {
+      consider(xyza_i_list[i].second, xyza_i_list[i].first);
+    }
+  }
+  if (id < 0) return;
+
+  used_ids_[id] = 1;
 
   if (id != 0) jumped = true;
 
@@ -191,9 +228,12 @@ void Target::update_ypda(const Armor & armor, int id)
   // Eigen::VectorXd R_dig{{4e-3, 4e-3, 1, 9e-2}};
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
+  const double side = std::abs(delta_angle);
+  // Frontal plates carry a reliable yaw. Trust that observation more so the
+  // model box does not trail the detection while the vehicle is spinning.
+  const double yaw_r = (side < 0.45) ? 2.5e-2 : (6e-2 + 8e-2 * side);
   Eigen::VectorXd R_dig{
-    {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1,
-     log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2}};
+    {4e-3, 8e-3 + 1.2e-2 * side, log(side + 1) + 1, yaw_r}};
 
   //测量过程噪声偏差的方差
   Eigen::MatrixXd R = R_dig.asDiagonal();
@@ -236,6 +276,27 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
     _armor_xyza_list.push_back({xyz[0], xyz[1], xyz[2], angle});
   }
   return _armor_xyza_list;
+}
+
+void Target::clamp_geometry()
+{
+  ekf_.x[8] = std::clamp(ekf_.x[8], 0.15, 0.35);
+  ekf_.x[9] = std::clamp(ekf_.x[9], -0.06, 0.06);
+  ekf_.x[10] = std::clamp(ekf_.x[10], -0.08, 0.08);
+  ekf_.x[7] = std::clamp(ekf_.x[7], -8.0, 8.0);
+  ekf_.x[5] = std::clamp(ekf_.x[5], -0.06, 0.06);
+
+  // Limit one-frame vertical steps. A bad side-view pitch sample can still
+  // pull the filter, but the boxes and aim point can no longer jump by
+  // several centimetres in a single update.
+  if (has_vertical_ref_) {
+    ekf_.x[4] = std::clamp(ekf_.x[4], vertical_z_ - 0.012, vertical_z_ + 0.012);
+    ekf_.x[10] = std::clamp(ekf_.x[10], vertical_h_ - 0.006, vertical_h_ + 0.006);
+  }
+  vertical_z_ = ekf_.x[4];
+  vertical_h_ = ekf_.x[10];
+  has_vertical_ref_ = true;
+  if (std::abs(ekf_.x[10]) > 0.03) height_order_ = ekf_.x[10] > 0.0 ? 1 : -1;
 }
 
 bool Target::diverged() const

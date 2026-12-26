@@ -31,7 +31,11 @@ public:
 
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
+  void begin_observation_batch();
   void update(const Armor & armor);
+  void update(const Armor & armor, int required_parity);
+  int height_order() const;
+  void clamp_geometry();
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
@@ -51,6 +55,11 @@ private:
   int update_count_;
 
   bool is_switch_, is_converged_;
+  bool has_vertical_ref_ = false;
+  double vertical_z_ = 0.0;
+  double vertical_h_ = 0.0;
+  int height_order_ = 0;
+  std::vector<char> used_ids_;
 
   tools::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;

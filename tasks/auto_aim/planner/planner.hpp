@@ -38,12 +38,14 @@ public:
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
+  void set_delay_times(double low_speed_delay_time, double high_speed_delay_time);
 
 private:
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
+  double coming_angle_, leaving_angle_;
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;
@@ -51,6 +53,7 @@ private:
   void setup_yaw_solver(const std::string & config_path);
   void setup_pitch_solver(const std::string & config_path);
 
+  Eigen::Vector4d select_aim_armor(const Target & target) const;
   Eigen::Matrix<double, 2, 1> aim(const Target & target, double bullet_speed);
   Trajectory get_trajectory(Target & target, double yaw0, double bullet_speed);
 };

@@ -96,3 +96,14 @@ R_pitch: [1]
 small_yaw_only: true
 use_lightbar_only: true
 enable_record: false
+enable_debug_view: true
+enable_timing_log: true
+enable_auto_delay: true
+auto_delay_margin: 0.015
+
+lightbar_threshold: 210
+lightbar_min_length: 28
+lightbar_max_armor_ratio: 4.0
+lightbar_max_side_ratio: 1.8
+lightbar_max_angle_diff: 20
+lightbar_max_rect_err: 30

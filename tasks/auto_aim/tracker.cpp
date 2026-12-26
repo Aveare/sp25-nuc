@@ -3,6 +3,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <tuple>
+#include <vector>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -27,6 +28,13 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
 }
 
 std::string Tracker::state() const { return state_; }
+
+int Tracker::take_outlier_rejects()
+{
+  int count = outlier_reject_count_;
+  outlier_reject_count_ = 0;
+  return count;
+}
 
 std::list<Target> Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
@@ -285,6 +293,9 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   if (found_count == 0) return false;
 
+  int accepted = 0;
+  const auto predicted = target_.armor_xyza_list();
+  std::vector<Armor *> gated;
   for (auto & armor : armors) {
     if (
       armor.name != target_.name || armor.type != target_.armor_type
@@ -294,9 +305,44 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
     solver_.solve(armor);
 
-    target_.update(armor);
+    double best_dist = 1e9;
+    double best_yaw = 1e9;
+    for (const auto & xyza : predicted) {
+      Eigen::Vector3d plate = xyza.head<3>();
+      best_dist = std::min(best_dist, (armor.xyz_in_world - plate).norm());
+      best_yaw = std::min(
+        best_yaw, std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])));
+    }
+
+    // Reject detections that cannot belong to the predicted vehicle model.
+    if (best_dist > 0.28 || best_yaw > 0.90) {
+      outlier_reject_count_++;
+      continue;
+    }
+
+    gated.push_back(&armor);
   }
 
+  target_.begin_observation_batch();
+  const int order = target_.height_order();
+  if (
+    gated.size() == 2 && order != 0 &&
+    std::abs(gated[0]->xyz_in_world[2] - gated[1]->xyz_in_world[2]) > 0.04) {
+    Armor * higher = gated[0]->xyz_in_world[2] >= gated[1]->xyz_in_world[2] ? gated[0] : gated[1];
+    Armor * lower = higher == gated[0] ? gated[1] : gated[0];
+    const int high_parity = order > 0 ? 1 : 0;
+    target_.update(*higher, high_parity);
+    target_.update(*lower, 1 - high_parity);
+    accepted = 2;
+  } else {
+    for (auto * armor : gated) {
+      target_.update(*armor);
+      accepted++;
+    }
+  }
+
+  if (accepted == 0) return false;
+  target_.clamp_geometry();
   return true;
 }
 
