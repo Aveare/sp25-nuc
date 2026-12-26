@@ -467,19 +467,26 @@ int main(int argc, char * argv[])
         } else {
           cmd.mode = fire ? SP_CMD_CTRL_FIRE : SP_CMD_CTRL_NO_FIRE;
         }
-        // Send the predicted aim point of the selected plate. The MPC state
-        // lags this reference, so the red AIM marker trails the plate.
-        cmd.yaw = plan.target_yaw;
+        cmd.yaw = plan.yaw;
         cmd.yaw_vel = plan.yaw_vel;
         cmd.yaw_acc = plan.yaw_acc;
-        cmd.pitch = plan.target_pitch;
+        static double sent_pitch = 0.0;
+        static bool have_sent_pitch = false;
+        double pitch_cmd = plan.pitch;
+        if (have_sent_pitch) {
+          const double max_step = 0.035;
+          pitch_cmd = sent_pitch + std::clamp(pitch_cmd - sent_pitch, -max_step, max_step);
+        }
+        sent_pitch = pitch_cmd;
+        have_sent_pitch = true;
+        cmd.pitch = static_cast<float>(pitch_cmd);
         cmd.pitch_vel = plan.pitch_vel;
         cmd.pitch_acc = plan.pitch_acc;
         gimbal.send(cmd);
 
         last_tx_mode.store(cmd.mode);
-        last_cmd_yaw.store(plan.target_yaw);
-        last_cmd_pitch.store(plan.target_pitch);
+        last_cmd_yaw.store(plan.yaw);
+        last_cmd_pitch.store(static_cast<float>(pitch_cmd));
 
         auto image_ns = last_image_ns.load();
         if (image_ns > 0) {
