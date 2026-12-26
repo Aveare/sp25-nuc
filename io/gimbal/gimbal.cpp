@@ -77,6 +77,12 @@ Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
   }
 }
 
+Eigen::Quaterniond Gimbal::latest_q() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return latest_q_;
+}
+
 void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 {
   tx_data_.mode = VisionToGimbal.mode;
@@ -166,6 +172,7 @@ void Gimbal::read_thread()
     queue_.push({q, t});
 
     std::lock_guard<std::mutex> lock(mutex_);
+    latest_q_ = q;
 
     state_.yaw = rx_data_.yaw;
     state_.yaw_vel = rx_data_.yaw_vel;

@@ -50,7 +50,7 @@ const std::string keys =
 
 using namespace std::chrono_literals;
 
-constexpr const char * kBuildId = "usbcdc-da1e878-r4";
+constexpr const char * kBuildId = "usbcdc-876f734-r6";
 
 struct PlanSnapshot
 {
@@ -348,6 +348,34 @@ int main(int argc, char * argv[])
   tools::ThreadSafeQueue<TimedTarget, true> target_queue(1);
   target_queue.push(TimedTarget{});
 
+  struct CapturedFrame
+  {
+    cv::Mat img;
+    std::chrono::steady_clock::time_point t{};
+    double capture_ms = 0;
+  };
+  struct DetectedFrame
+  {
+    cv::Mat img;
+    std::chrono::steady_clock::time_point t{};
+    double capture_ms = 0;
+    double detect_ms = 0;
+    double pose_ms = 0;
+    Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+    io::GimbalState gs{};
+    std::vector<auto_aim::Lightbar> lightbars;
+    std::list<auto_aim::Armor> armors;
+    PairRejectStats rejects;
+  };
+  tools::ThreadSafeQueue<CapturedFrame, true> capture_queue(1);
+  tools::ThreadSafeQueue<DetectedFrame, true> detect_queue(1);
+  std::mutex solver_mutex;
+  std::mutex view_mutex;
+  std::condition_variable view_cv;
+  ViewSnapshot latest_view;
+  bool view_ready = false;
+  uint64_t view_seq = 0;
+
   cv::Mat morph_kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
 
   std::atomic<bool> quit = false;
@@ -563,58 +591,114 @@ int main(int argc, char * argv[])
 
   double fps = 0.0;
   double smooth_e2e_ms = 0.0;
-  double last_px_err = -1.0;
-  double last_px_dx = 0.0;
-  double last_px_dy = 0.0;
-  int frame_index = 0;
+  std::atomic<double> last_draw_ms_atomic{0.0};
+
+  auto capture_thread = std::thread([&]() {
+    while (!quit && !exiter.exit()) {
+      const auto capture_start = std::chrono::steady_clock::now();
+      cv::Mat img;
+      std::chrono::steady_clock::time_point t;
+      camera.read(img, t);
+      if (img.empty()) continue;
+      CapturedFrame frame;
+      frame.img = img;
+      frame.t = t;
+      frame.capture_ms = tools::delta_time(std::chrono::steady_clock::now(), capture_start) * 1e3;
+      last_image_ns.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+      capture_queue.push(std::move(frame));
+    }
+    capture_queue.push(CapturedFrame{});
+  });
+
+  auto detect_thread = std::thread([&]() {
+    while (!quit && !exiter.exit()) {
+      CapturedFrame frame = capture_queue.pop();
+      if (frame.img.empty()) break;
+      const auto detect_start = std::chrono::steady_clock::now();
+      DetectedFrame detected;
+      detected.img = std::move(frame.img);
+      detected.t = frame.t;
+      detected.capture_ms = frame.capture_ms;
+      if (use_lightbar_only) {
+        detected.armors = detect_lightbar_pairs(
+          detected.img, morph_kernel, enemy_color, lb_threshold, lb_min_len, lb_max_ar, lb_max_sr,
+          lb_max_ad, lb_max_re, detected.lightbars, detected.rejects);
+      } else {
+        detected.armors = yolo->detect(detected.img);
+      }
+      detected.detect_ms = tools::delta_time(std::chrono::steady_clock::now(), detect_start) * 1e3;
+      detect_queue.push(std::move(detected));
+    }
+    detect_queue.push(DetectedFrame{});
+  });
+
+  std::thread draw_thread;
+  if (enable_debug_view) {
+    draw_thread = std::thread([&]() {
+      auto_aim::Solver draw_solver(config_path);
+      uint64_t drawn_seq = 0;
+      while (!quit && !exiter.exit()) {
+        ViewSnapshot snap;
+        {
+          std::unique_lock<std::mutex> lock(view_mutex);
+          view_cv.wait_for(lock, 20ms, [&] { return quit.load() || view_seq != drawn_seq; });
+          if (quit || exiter.exit()) break;
+          if (!view_ready || view_seq == drawn_seq) continue;
+          snap = latest_view;
+          drawn_seq = view_seq;
+        }
+        const auto draw_start = std::chrono::steady_clock::now();
+        draw_debug_view(snap, draw_solver, gimbal.str(snap.mode));
+        last_draw_ms_atomic.store(
+          tools::delta_time(std::chrono::steady_clock::now(), draw_start) * 1e3);
+        if (cv::waitKey(1) == 'q') {
+          quit = true;
+          view_cv.notify_all();
+          break;
+        }
+      }
+    });
+  }
+
   auto last_loop = std::chrono::steady_clock::now();
   auto last_log = last_loop;
+  uint64_t frame_seq = 0;
 
   while (!quit && !exiter.exit()) {
-    auto loop_start = std::chrono::steady_clock::now();
+    DetectedFrame detected = detect_queue.pop();
+    if (detected.img.empty()) break;
+    const auto track_start = std::chrono::steady_clock::now();
+
     mode = gimbal.mode();
     if (last_mode != mode) {
       tools::logger()->info("Switch to {}", gimbal.str(mode));
       last_mode = mode.load();
     }
 
-    cv::Mat img;
-    std::chrono::steady_clock::time_point t;
-    camera.read(img, t);
-    if (img.empty()) continue;
-    auto after_capture = std::chrono::steady_clock::now();
-    last_image_ns.store(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
-
-    auto q = gimbal.q(t);
+    const auto pose_start = std::chrono::steady_clock::now();
+    auto q = gimbal.latest_q();
     auto gs = gimbal.state();
-    auto after_pose = std::chrono::steady_clock::now();
-    if (recorder) recorder->record(img, q, t);
-    solver.set_R_gimbal2world(q);
+    detected.pose_ms = tools::delta_time(std::chrono::steady_clock::now(), pose_start) * 1e3;
+    const auto after_pose = std::chrono::steady_clock::now();
+    if (recorder) recorder->record(detected.img, q, detected.t);
 
-    std::vector<auto_aim::Lightbar> lightbars;
-    std::list<auto_aim::Armor> armors;
     std::list<auto_aim::Target> targets;
-    PairRejectStats rejects;
-
-    if (use_lightbar_only) {
-      armors = detect_lightbar_pairs(
-        img, morph_kernel, enemy_color, lb_threshold, lb_min_len, lb_max_ar, lb_max_sr, lb_max_ad,
-        lb_max_re, lightbars, rejects);
-    } else {
-      armors = yolo->detect(img);
-    }
-    auto after_detect = std::chrono::steady_clock::now();
-
-    static uint64_t frame_seq = 0;
     ++frame_seq;
+    {
+      std::lock_guard<std::mutex> lock(solver_mutex);
+      solver.set_R_gimbal2world(q);
+      if (mode.load() == io::GimbalMode::AUTO_AIM) {
+        targets = tracker.track(detected.armors, detected.t);
+      }
+    }
+
     if (mode.load() == io::GimbalMode::AUTO_AIM) {
-      targets = tracker.track(armors, t);
       TimedTarget item;
-      item.t = t;
+      item.t = detected.t;
       item.seq = frame_seq;
       if (!targets.empty()) item.target = targets.front();
-      for (const auto & armor : armors) {
+      for (const auto & armor : detected.armors) {
         if (armor.id >= 0) item.observations.emplace_back(armor.id, armor.xyz_in_world);
       }
       target_queue.push(item);
@@ -623,24 +707,28 @@ int main(int argc, char * argv[])
       target_queue.push(TimedTarget{});
       gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
     }
-    auto after_track = std::chrono::steady_clock::now();
+    const auto after_track = std::chrono::steady_clock::now();
 
     double px_err = -1.0;
     double px_dx = 0.0;
     double px_dy = 0.0;
     int obs_id = targets.empty() ? -1 : targets.front().last_id;
-    if (!targets.empty() && !armors.empty() && obs_id >= 0) {
+    if (!targets.empty() && !detected.armors.empty() && obs_id >= 0) {
       auto xyza_list = targets.front().armor_xyza_list();
       if (obs_id < static_cast<int>(xyza_list.size())) {
         const auto & xyza = xyza_list[obs_id];
-        auto pts = solver.reproject_armor(
-          xyza.head<3>(), xyza[3], targets.front().armor_type, targets.front().name);
+        std::vector<cv::Point2f> pts;
+        {
+          std::lock_guard<std::mutex> lock(solver_mutex);
+          pts = solver.reproject_armor(
+            xyza.head<3>(), xyza[3], targets.front().armor_type, targets.front().name);
+        }
         if (pts.size() == 4) {
           cv::Point2f model_c(0.f, 0.f);
           for (const auto & p : pts) model_c += p;
           model_c *= 0.25f;
           const auto_aim::Armor * matched = nullptr;
-          for (const auto & armor : armors) {
+          for (const auto & armor : detected.armors) {
             if (armor.id == obs_id) {
               matched = &armor;
               break;
@@ -654,9 +742,6 @@ int main(int argc, char * argv[])
         }
       }
     }
-    last_px_err = px_err;
-    last_px_dx = px_dx;
-    last_px_dy = px_dy;
 
     double e2e_ms = last_e2e_ms.load();
     if (e2e_ms > 0.0) smooth_e2e_ms = (smooth_e2e_ms == 0.0) ? e2e_ms : 0.9 * smooth_e2e_ms + 0.1 * e2e_ms;
@@ -671,30 +756,35 @@ int main(int argc, char * argv[])
     applied_delay_s.store(delay_s);
 
     auto loop_now = std::chrono::steady_clock::now();
+    double loop_dt = tools::delta_time(loop_now, last_loop);
+    last_loop = loop_now;
+    if (loop_dt > 0.0) {
+      double inst_fps = 1.0 / loop_dt;
+      fps = (fps == 0.0) ? inst_fps : 0.9 * fps + 0.1 * inst_fps;
+    }
 
     TimingStats timing;
-    timing.capture_ms = tools::delta_time(after_capture, loop_start) * 1e3;
-    timing.pose_ms = tools::delta_time(after_pose, after_capture) * 1e3;
-    timing.detect_ms = tools::delta_time(after_detect, after_pose) * 1e3;
-    timing.track_ms = tools::delta_time(after_track, after_detect) * 1e3;
-    timing.ctrl_ms = tools::delta_time(after_track, loop_start) * 1e3;
-    timing.draw_ms = last_draw_ms;
+    timing.capture_ms = detected.capture_ms;
+    timing.pose_ms = detected.pose_ms;
+    timing.detect_ms = detected.detect_ms;
+    timing.track_ms = tools::delta_time(after_track, after_pose) * 1e3;
+    timing.ctrl_ms = tools::delta_time(after_track, track_start) * 1e3;
+    timing.draw_ms = last_draw_ms_atomic.load();
     timing.e2e_ms = e2e_ms;
     timing.delay_s = delay_s;
 
     if (enable_debug_view) {
-      auto draw_start = std::chrono::steady_clock::now();
       ViewSnapshot snap;
-      snap.img = img;
-      snap.lightbars = lightbars;
-      snap.armors = armors;
+      snap.img = detected.img;
+      snap.lightbars = detected.lightbars;
+      snap.armors = detected.armors;
       snap.targets = targets;
       snap.q = q;
       snap.gs = gs;
       snap.mode = mode.load();
       snap.fps = fps;
       snap.timing = timing;
-      snap.rejects = rejects;
+      snap.rejects = detected.rejects;
       snap.use_lightbar_only = use_lightbar_only;
       PlanSnapshot plan_copy;
       {
@@ -717,34 +807,37 @@ int main(int argc, char * argv[])
       snap.pred_xyza = plan_copy.pred_xyza;
       snap.build_id = kBuildId;
       snap.runtime_ok = runtime_ok;
-      draw_debug_view(snap, solver, gimbal.str(snap.mode));
-      last_draw_ms = tools::delta_time(std::chrono::steady_clock::now(), draw_start) * 1e3;
-      if (cv::waitKey(1) == 'q') break;
-    }
-
-    loop_now = std::chrono::steady_clock::now();
-    double loop_dt = tools::delta_time(loop_now, last_loop);
-    last_loop = loop_now;
-    if (loop_dt > 0.0) {
-      double inst_fps = 1.0 / loop_dt;
-      fps = (fps == 0.0) ? inst_fps : 0.9 * fps + 0.1 * inst_fps;
+      {
+        std::lock_guard<std::mutex> lock(view_mutex);
+        latest_view = std::move(snap);
+        view_ready = true;
+        ++view_seq;
+      }
+      view_cv.notify_one();
     }
 
     if (enable_timing_log && tools::delta_time(loop_now, last_log) >= 1.0) {
       tools::logger()->info(
         "[timing] fps={:.1f} cap={:.1f} pose={:.1f} det={:.1f} trk={:.1f} ctrl={:.1f} draw={:.1f} "
         "e2e={:.1f}ms delay={:.0f}ms LB={} Armors={} Tgt={} px_err={:.1f} dx={:.1f} dy={:.1f} "
-        "out={} reject(a/m/r/s/e/y/d/o/n)={}/{}/{}/{}/{}/{}/{}/{}/{} build={}",
+        "out={} reject(a/m/r/s/e/y/d/o/n)={}/{}/{}/{}/{}/{}/{}/{}/{} build={} async=1",
         fps, timing.capture_ms, timing.pose_ms, timing.detect_ms, timing.track_ms, timing.ctrl_ms,
-        last_draw_ms, timing.e2e_ms, delay_s * 1e3, lightbars.size(), armors.size(), targets.size(),
-        px_err, px_dx, px_dy, tracker.take_outlier_rejects(), rejects.angle, rejects.middle,
-        rejects.ratio, rejects.side, rejects.rect, rejects.ydiff, rejects.dup, rejects.overlap,
-        rejects.span, kBuildId);
+        timing.draw_ms, timing.e2e_ms, delay_s * 1e3, detected.lightbars.size(), detected.armors.size(),
+        targets.size(), px_err, px_dx, px_dy, tracker.take_outlier_rejects(), detected.rejects.angle,
+        detected.rejects.middle, detected.rejects.ratio, detected.rejects.side, detected.rejects.rect,
+        detected.rejects.ydiff, detected.rejects.dup, detected.rejects.overlap, detected.rejects.span,
+        kBuildId);
       last_log = loop_now;
     }
   }
 
   quit = true;
+  view_cv.notify_all();
+  capture_queue.push(CapturedFrame{});
+  detect_queue.push(DetectedFrame{});
+  if (capture_thread.joinable()) capture_thread.join();
+  if (detect_thread.joinable()) detect_thread.join();
+  if (draw_thread.joinable()) draw_thread.join();
   if (plan_thread.joinable()) plan_thread.join();
   gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
   return 0;
