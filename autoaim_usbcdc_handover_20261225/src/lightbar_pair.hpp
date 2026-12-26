@@ -19,6 +19,7 @@ struct PairRejectStats
   int dup = 0;
   int overlap = 0;
   int lenmis = 0;
+  int span = 0;
 };
 
 inline auto_aim::Color get_lb_color(const cv::Mat & bgr_img, const std::vector<cv::Point> & contour)
@@ -167,6 +168,13 @@ inline std::list<auto_aim::Armor> detect_lightbar_pairs(
     const auto & left = out_lightbars[i];
     const auto & right = out_lightbars[j];
     double avg_len = 0.5 * (left.length + right.length);
+    const double bar_dist = cv::norm(left.center - right.center);
+    // A normal small plate is about 2 lightbar lengths wide. A pair that
+    // reaches across two real plates is much wider, even when IoU is small.
+    if (bar_dist > 3.35 * avg_len) {
+      stats.span++;
+      return;
+    }
     if (std::abs(left.center.y - right.center.y) > 0.90 * avg_len) {
       stats.ydiff++;
       return;
@@ -213,6 +221,19 @@ inline std::list<auto_aim::Armor> detect_lightbar_pairs(
       }
     }
     if (overlapped) continue;
+    bool crosses_kept = false;
+    const float c_min = std::min(c.armor.left.center.x, c.armor.right.center.x);
+    const float c_max = std::max(c.armor.left.center.x, c.armor.right.center.x);
+    for (const auto & kept : armors) {
+      const float k_min = std::min(kept.left.center.x, kept.right.center.x);
+      const float k_max = std::max(kept.left.center.x, kept.right.center.x);
+      if (c_min < k_min - 2.0f && c_max > k_max + 2.0f) {
+        crosses_kept = true;
+        stats.span++;
+        break;
+      }
+    }
+    if (crosses_kept) continue;
     used[c.l] = used[c.r] = true;
     auto & a = c.armor;
     a.type = auto_aim::ArmorType::small;

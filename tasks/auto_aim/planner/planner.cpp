@@ -132,8 +132,10 @@ Plan Planner::plan(Target target, double bullet_speed)
   // 2. Get trajectory
   double yaw0;
   Trajectory traj;
+  Eigen::Matrix<double, 2, 1> ballistic;
   try {
-    yaw0 = aim(target, bullet_speed)(0);
+    ballistic = aim(target, bullet_speed);
+    yaw0 = ballistic(0);
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
@@ -169,8 +171,10 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
   plan.aim_id = locked_aim_id_;
-  plan.ref_yaw = plan.target_yaw;
-  plan.ref_pitch = plan.target_pitch;
+  // Keep the ballistic aim as the reference. The trajectory midpoint is the
+  // command that will be rate-limited before USB-CDC send.
+  plan.ref_yaw = static_cast<float>(ballistic(0));
+  plan.ref_pitch = static_cast<float>(ballistic(1));
   last_aim_id_ = locked_aim_id_;
 
   auto shoot_offset_ = 2;

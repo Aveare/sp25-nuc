@@ -7,11 +7,17 @@
 #include <condition_variable>
 #include <list>
 #include <mutex>
+#include <Eigen/Dense>
 #include <opencv2/opencv.hpp>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include <fstream>
+#include <unistd.h>
+#endif
 
 #include "io/camera.hpp"
 #include "io/gimbal/gimbal.hpp"
@@ -40,6 +46,61 @@ const std::string keys =
   "{@config-path   | configs/usbcdc.yaml | yaml配置文件路径 }";
 
 using namespace std::chrono_literals;
+
+constexpr const char * kBuildId = "usbcdc-1bbf38a-r2";
+
+struct PlanSnapshot
+{
+  uint64_t seq = 0;
+  uint8_t tx_mode = 0;
+  float cmd_yaw = 0;
+  float cmd_pitch = 0;
+  float cmd_pitch_vel = 0;
+  float cmd_pitch_acc = 0;
+  float ref_yaw = 0;
+  float ref_pitch = 0;
+  int plan_id = -1;
+  double send_dt = 0.01;
+  std::vector<Eigen::Vector4d> pred_xyza;
+};
+
+#ifdef __linux__
+static std::string runtime_exe_path()
+{
+  char buf[512] = {};
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return {};
+  return std::string(buf, static_cast<size_t>(n));
+}
+
+static bool runtime_matches_disk(std::string & detail)
+{
+  const std::string exe = runtime_exe_path();
+  detail = exe;
+  if (exe.empty()) return false;
+  if (exe.find("(deleted)") != std::string::npos) return false;
+  std::ifstream self("/proc/self/exe", std::ios::binary);
+  std::ifstream disk(exe, std::ios::binary);
+  if (!self || !disk) return false;
+  self.seekg(0, std::ios::end);
+  disk.seekg(0, std::ios::end);
+  if (self.tellg() != disk.tellg()) return false;
+  self.seekg(0);
+  disk.seekg(0);
+  constexpr std::size_t kChunk = 1 << 16;
+  std::string a(kChunk, '\0'), b(kChunk, '\0');
+  while (self && disk) {
+    self.read(a.data(), static_cast<std::streamsize>(kChunk));
+    disk.read(b.data(), static_cast<std::streamsize>(kChunk));
+    const auto na = self.gcount();
+    const auto nb = disk.gcount();
+    if (na != nb || a.compare(0, static_cast<size_t>(na), b, 0, static_cast<size_t>(nb)) != 0)
+      return false;
+    if (na == 0) break;
+  }
+  return true;
+}
+#endif
 
 
 struct TimingStats
@@ -77,6 +138,10 @@ struct ViewSnapshot
   PairRejectStats rejects;
   bool use_lightbar_only = true;
   uint64_t seq = 0;
+  uint64_t plan_seq = 0;
+  std::vector<Eigen::Vector4d> pred_xyza;
+  std::string build_id;
+  bool runtime_ok = true;
 };
 
 static void draw_debug_view(
@@ -104,12 +169,14 @@ static void draw_debug_view(
   }
 
   auto line1 = fmt::format(
-    "FPS: {:.1f} | {} | LB:{} Armors:{} Tgt:{} | {} | fire=LOCKED", snap.fps, mode_str,
+    "FPS: {:.1f} | {} | LB:{} Armors:{} Tgt:{} | {} | fire=LOCKED | {}{}", snap.fps, mode_str,
     snap.lightbars.size(), snap.armors.size(), snap.targets.size(),
-    snap.use_lightbar_only ? "LIGHTBAR_1TO1" : "YOLO");
+    snap.use_lightbar_only ? "LIGHTBAR_1TO1" : "YOLO", snap.build_id,
+    snap.runtime_ok ? "" : " | RUNTIME_MISMATCH");
   auto line2 = fmt::format(
-    "RX yaw={:.3f} pitch={:.3f} bspd={:.1f} | TX mode={} yaw={:.3f} pitch={:.3f}", snap.gs.yaw,
-    snap.gs.pitch, snap.gs.bullet_speed, snap.tx_mode, snap.cmd_yaw, snap.cmd_pitch);
+    "RX yaw={:.3f} pitch={:.3f} bspd={:.1f} | TX mode={} yaw={:.3f} pitch={:.3f} | REF yaw={:.3f} pitch={:.3f}",
+    snap.gs.yaw, snap.gs.pitch, snap.gs.bullet_speed, snap.tx_mode, snap.cmd_yaw, snap.cmd_pitch,
+    snap.ref_yaw, snap.ref_pitch);
   auto line_t = fmt::format(
     "dt cap:{:.1f} pose:{:.1f} det:{:.1f} trk:{:.1f} ctrl:{:.1f} draw:{:.1f} e2e:{:.1f}ms dly:{:.0f}ms",
     snap.timing.capture_ms, snap.timing.pose_ms, snap.timing.detect_ms, snap.timing.track_ms,
@@ -123,9 +190,9 @@ static void draw_debug_view(
     const auto & tgt = snap.targets.front();
     auto ekf_x = tgt.ekf_x();
     auto line3 = fmt::format(
-      "EKF r={:.3f}m l={:.3f}m h={:.3f}m z={:.3f}m w={:.2f}rad/s | obs={} plan={} dx={:.1f} dy={:.1f}",
-      ekf_x[8], ekf_x[9], ekf_x[10], ekf_x[4], ekf_x[7], snap.obs_id, snap.plan_id, snap.px_dx,
-      snap.px_dy);
+      "EKF r={:.3f}m l={:.3f}m h={:.3f}m z={:.3f}m w={:.2f}rad/s | obs={} plan={} seq={}/{} dx={:.1f} dy={:.1f}",
+      ekf_x[8], ekf_x[9], ekf_x[10], ekf_x[4], ekf_x[7], snap.obs_id, snap.plan_id, snap.seq,
+      snap.plan_seq, snap.px_dx, snap.px_dy);
     tools::draw_text(show, line3, cv::Point(10, 114), cv::Scalar(255, 255, 0), 0.58, 2);
 
     std::vector<cv::Point3f> center_w{
@@ -168,12 +235,9 @@ static void draw_debug_view(
     double d = std::sqrt(ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2] + ekf_x[4] * ekf_x[4]);
     if (d > 0.3 && d < 12.0) proj_dist = d;
   }
-  if (!snap.targets.empty()) {
-    auto pred = snap.targets.front();
-    double bspd = snap.gs.bullet_speed;
-    if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
-    pred.predict(snap.timing.delay_s + proj_dist / bspd);
-    auto pred_list = pred.armor_xyza_list();
+  if (!snap.targets.empty() && !snap.pred_xyza.empty()) {
+    const auto & pred = snap.targets.front();
+    const auto & pred_list = snap.pred_xyza;
     for (std::size_t idx = 0; idx < pred_list.size(); ++idx) {
       const auto & xyza = pred_list[idx];
       auto pts_f = solver.reproject_armor(xyza.head<3>(), xyza[3], pred.armor_type, pred.name);
@@ -299,17 +363,25 @@ int main(int argc, char * argv[])
   std::atomic<bool> quit = false;
   std::atomic<io::GimbalMode> mode{io::GimbalMode::IDLE};
   auto last_mode{io::GimbalMode::IDLE};
-  std::atomic<uint8_t> last_tx_mode{SP_CMD_IDLE};
-  std::atomic<float> last_cmd_yaw{0.0f};
-  std::atomic<float> last_cmd_pitch{0.0f};
-  std::atomic<float> last_ref_yaw{0.0f};
-  std::atomic<float> last_ref_pitch{0.0f};
-  std::atomic<int> last_plan_id{-1};
+  std::mutex plan_mutex;
+  PlanSnapshot plan_snap;
   std::atomic<double> applied_delay_s{0.0};
   std::atomic<double> last_e2e_ms{0.0};
   std::atomic<int64_t> last_image_ns{0};
 
   double last_draw_ms = 0.0;
+
+  std::string runtime_detail = "n/a";
+  bool runtime_ok = true;
+#ifdef __linux__
+  runtime_ok = runtime_matches_disk(runtime_detail);
+#endif
+  tools::logger()->info(
+    "[USB-CDC] build={} runtime={} match={}", kBuildId, runtime_detail, runtime_ok);
+  if (!runtime_ok) {
+    tools::logger()->warn(
+      "[USB-CDC] running binary does not match the file on disk; do not use this process to judge new code");
+  }
 
   tools::logger()->info(
     "[USB-CDC] small_yaw_only={} use_lightbar_only={} debug_view={} auto_delay={} enemy={} "
@@ -319,16 +391,21 @@ int main(int argc, char * argv[])
 
   auto plan_thread = std::thread([&]() {
     double sent_pitch = 0.0;
+    double sent_pitch_vel = 0.0;
     bool have_sent_pitch = false;
-    uint64_t last_plan_seq = 0;
+    auto last_send = std::chrono::steady_clock::now();
+    auto publish_idle = [&]() {
+      std::lock_guard<std::mutex> lock(plan_mutex);
+      plan_snap = PlanSnapshot{};
+    };
     while (!quit) {
       if (!target_queue.empty() && mode == io::GimbalMode::AUTO_AIM) {
         auto item = target_queue.front();
         if (!item.target.has_value()) {
           planner.reset();
           have_sent_pitch = false;
-          last_tx_mode.store(SP_CMD_IDLE);
-          last_plan_id.store(-1);
+          sent_pitch_vel = 0.0;
+          publish_idle();
           gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
           std::this_thread::sleep_for(10ms);
           continue;
@@ -338,7 +415,8 @@ int main(int argc, char * argv[])
         if (age_s > 0.12) {
           planner.reset();
           have_sent_pitch = false;
-          last_tx_mode.store(SP_CMD_IDLE);
+          sent_pitch_vel = 0.0;
+          publish_idle();
           std::this_thread::sleep_for(10ms);
           continue;
         }
@@ -357,6 +435,7 @@ int main(int argc, char * argv[])
           cmd.mode = SP_CMD_IDLE;
           planner.reset();
           have_sent_pitch = false;
+          sent_pitch_vel = 0.0;
         } else if (small_yaw_only) {
           cmd.mode = fire ? SP_CMD_SMALL_YAW_FIRE : SP_CMD_SMALL_YAW_ONLY;
         } else {
@@ -365,35 +444,60 @@ int main(int argc, char * argv[])
         cmd.yaw = plan.target_yaw;
         cmd.yaw_vel = plan.yaw_vel;
         cmd.yaw_acc = plan.yaw_acc;
+        const auto send_now = std::chrono::steady_clock::now();
+        double send_dt = tools::delta_time(send_now, last_send);
+        if (send_dt < 0.004 || send_dt > 0.050) send_dt = 0.01;
         double pitch_cmd = plan.target_pitch;
         double pitch_vel = plan.pitch_vel;
+        double pitch_acc = plan.pitch_acc;
         if (have_sent_pitch) {
           const double max_step = 0.035;
           pitch_cmd = sent_pitch + std::clamp(pitch_cmd - sent_pitch, -max_step, max_step);
-          pitch_vel = (pitch_cmd - sent_pitch) / 0.01;
+          pitch_vel = (pitch_cmd - sent_pitch) / send_dt;
+          pitch_acc = (pitch_vel - sent_pitch_vel) / send_dt;
         }
         sent_pitch = pitch_cmd;
+        sent_pitch_vel = pitch_vel;
         have_sent_pitch = plan.control;
+        last_send = send_now;
         cmd.pitch = static_cast<float>(pitch_cmd);
         cmd.pitch_vel = static_cast<float>(pitch_vel);
-        cmd.pitch_acc = plan.pitch_acc;
+        cmd.pitch_acc = static_cast<float>(pitch_acc);
         gimbal.send(cmd);
 
-        last_tx_mode.store(cmd.mode);
-        last_cmd_yaw.store(plan.target_yaw);
-        last_cmd_pitch.store(static_cast<float>(pitch_cmd));
-        last_ref_yaw.store(plan.ref_yaw);
-        last_ref_pitch.store(plan.ref_pitch);
-        last_plan_id.store(plan.aim_id);
-        last_plan_seq = item.seq;
+        PlanSnapshot next;
+        next.seq = item.seq;
+        next.tx_mode = cmd.mode;
+        next.cmd_yaw = plan.target_yaw;
+        next.cmd_pitch = static_cast<float>(pitch_cmd);
+        next.cmd_pitch_vel = static_cast<float>(pitch_vel);
+        next.cmd_pitch_acc = static_cast<float>(pitch_acc);
+        next.ref_yaw = plan.ref_yaw;
+        next.ref_pitch = plan.ref_pitch;
+        next.plan_id = plan.aim_id;
+        next.send_dt = send_dt;
+        if (item.target.has_value()) {
+          auto pred = *item.target;
+          double bspd = gs.bullet_speed;
+          if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
+          const auto ekf_x = pred.ekf_x();
+          double dist = std::sqrt(ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2] + ekf_x[4] * ekf_x[4]);
+          if (dist < 0.3 || dist > 12.0) dist = 2.0;
+          pred.predict(delay + dist / bspd);
+          next.pred_xyza = pred.armor_xyza_list();
+        }
+        {
+          std::lock_guard<std::mutex> lock(plan_mutex);
+          plan_snap = std::move(next);
+        }
 
         last_e2e_ms.store(tools::delta_time(std::chrono::steady_clock::now(), item.t) * 1e3);
         std::this_thread::sleep_for(10ms);
       } else {
         planner.reset();
         have_sent_pitch = false;
-        last_tx_mode.store(SP_CMD_IDLE);
-        last_plan_id.store(-1);
+        sent_pitch_vel = 0.0;
+        publish_idle();
         std::this_thread::sleep_for(20ms);
       }
     }
@@ -474,19 +578,17 @@ int main(int argc, char * argv[])
           cv::Point2f model_c(0.f, 0.f);
           for (const auto & p : pts) model_c += p;
           model_c *= 0.25f;
-          double best = 1e9;
           const auto_aim::Armor * matched = nullptr;
           for (const auto & armor : armors) {
-            double dist = cv::norm(armor.center - model_c);
-            if (dist < best) {
-              best = dist;
+            if (armor.id == obs_id) {
               matched = &armor;
+              break;
             }
           }
           if (matched != nullptr) {
             px_dx = model_c.x - matched->center.x;
             px_dy = model_c.y - matched->center.y;
-            px_err = best;
+            px_err = cv::norm(matched->center - model_c);
           }
         }
       }
@@ -533,16 +635,25 @@ int main(int argc, char * argv[])
       snap.timing = timing;
       snap.rejects = rejects;
       snap.use_lightbar_only = use_lightbar_only;
-      snap.tx_mode = last_tx_mode.load();
-      snap.cmd_yaw = last_cmd_yaw.load();
-      snap.cmd_pitch = last_cmd_pitch.load();
-      snap.ref_yaw = last_ref_yaw.load();
-      snap.ref_pitch = last_ref_pitch.load();
+      PlanSnapshot plan_copy;
+      {
+        std::lock_guard<std::mutex> lock(plan_mutex);
+        plan_copy = plan_snap;
+      }
+      snap.tx_mode = plan_copy.tx_mode;
+      snap.cmd_yaw = plan_copy.cmd_yaw;
+      snap.cmd_pitch = plan_copy.cmd_pitch;
+      snap.ref_yaw = plan_copy.ref_yaw;
+      snap.ref_pitch = plan_copy.ref_pitch;
       snap.obs_id = obs_id;
-      snap.plan_id = last_plan_id.load();
+      snap.plan_id = plan_copy.plan_id;
       snap.px_dx = px_dx;
       snap.px_dy = px_dy;
       snap.seq = frame_seq;
+      snap.plan_seq = plan_copy.seq;
+      snap.pred_xyza = plan_copy.pred_xyza;
+      snap.build_id = kBuildId;
+      snap.runtime_ok = runtime_ok;
       draw_debug_view(snap, solver, gimbal.str(snap.mode));
       last_draw_ms = tools::delta_time(std::chrono::steady_clock::now(), draw_start) * 1e3;
       if (cv::waitKey(1) == 'q') break;
@@ -560,11 +671,12 @@ int main(int argc, char * argv[])
       tools::logger()->info(
         "[timing] fps={:.1f} cap={:.1f} pose={:.1f} det={:.1f} trk={:.1f} ctrl={:.1f} draw={:.1f} "
         "e2e={:.1f}ms delay={:.0f}ms LB={} Armors={} Tgt={} px_err={:.1f} dx={:.1f} dy={:.1f} "
-        "out={} reject(a/m/r/s/e/y/d)={}/{}/{}/{}/{}/{}/{}",
+        "out={} reject(a/m/r/s/e/y/d/o/n)={}/{}/{}/{}/{}/{}/{}/{}/{} build={}",
         fps, timing.capture_ms, timing.pose_ms, timing.detect_ms, timing.track_ms, timing.ctrl_ms,
         last_draw_ms, timing.e2e_ms, delay_s * 1e3, lightbars.size(), armors.size(), targets.size(),
         px_err, px_dx, px_dy, tracker.take_outlier_rejects(), rejects.angle, rejects.middle,
-        rejects.ratio, rejects.side, rejects.rect, rejects.ydiff, rejects.dup);
+        rejects.ratio, rejects.side, rejects.rect, rejects.ydiff, rejects.dup, rejects.overlap,
+        rejects.span, kBuildId);
       last_log = loop_now;
     }
   }

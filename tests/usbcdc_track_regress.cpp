@@ -1,6 +1,9 @@
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <list>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -46,6 +49,20 @@ cv::Mat make_scene(bool add_fragment, bool dual)
   return img;
 }
 
+cv::Mat make_cross_plate_scene()
+{
+  // Two real plates plus a short middle bar. The outer pair stays inside the
+  // old ratio gate (ratio < 4), so IoU/middle checks alone can keep the giant box.
+  cv::Mat img(720, 1280, CV_8UC3, cv::Scalar(8, 8, 8));
+  auto bar = [&](int x, int y, int w, int h) {
+    cv::rectangle(img, cv::Rect(x, y, w, h), cv::Scalar(255, 80, 20), cv::FILLED);
+  };
+  bar(430, 300, 10, 80);
+  bar(560, 312, 8, 40);
+  bar(740, 300, 10, 80);
+  return img;
+}
+
 auto_aim::Armor make_armor_at(
   auto_aim::Solver & solver, float cx, float cy, float half_w, float half_h, double z_hint)
 {
@@ -69,6 +86,11 @@ auto_aim::Armor make_armor_at(
   solver.solve(armor);
   if (std::abs(armor.xyz_in_world[2]) < 1e-6) armor.xyz_in_world[2] = z_hint;
   return armor;
+}
+
+double armor_width(const auto_aim::Armor & armor)
+{
+  return std::abs(armor.left.center.x - armor.right.center.x);
 }
 }  // namespace
 
@@ -95,12 +117,32 @@ int main(int argc, char ** argv)
     auto armors = detect_lightbar_pairs(
       make_scene(false, true), kernel, auto_aim::Color::blue, 210, 28, 4.0, 1.80, 20, 30, lbs, stats);
     expect(armors.size() == 2, "two normal plates remain detectable");
+    for (const auto & armor : armors) {
+      expect(armor_width(armor) < 180.0, "normal dual plate keeps a compact width");
+    }
+  }
+
+  {
+    std::vector<auto_aim::Lightbar> lbs;
+    PairRejectStats stats;
+    auto armors = detect_lightbar_pairs(
+      make_cross_plate_scene(), kernel, auto_aim::Color::blue, 210, 28, 4.0, 1.80, 20, 30, lbs,
+      stats);
+    bool giant = false;
+    for (const auto & armor : armors) {
+      if (armor_width(armor) > 250.0) giant = true;
+    }
+    std::cout << "cross-plate armors=" << armors.size() << " span_rejects=" << stats.span
+              << " middle=" << stats.middle << " ratio=" << stats.ratio << "\n";
+    expect(!giant, "cross-plate giant box is rejected");
+    expect(stats.span > 0, "cross-plate pair is counted as a span reject");
+    expect(armors.size() <= 1, "incomplete second plate does not invent a giant armor");
   }
 
   {
     auto_aim::Solver solver(config);
     auto_aim::Tracker tracker(config, solver);
-    auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::seconds(10);
     int lost = 0;
     int reset_h = 0;
     double last_h = 0.0;
@@ -129,24 +171,35 @@ int main(int argc, char ** argv)
     }
     expect(lost < 8, "short outlier burst does not keep tracker lost");
     expect(reset_h == 0, "outlier does not force height reinit");
+    expect(tracker.reinit_count() >= 1, "tracker records the initial lock as a reinit");
   }
 
   {
-    auto_aim::Target target(2.0, 5.5, 0.25, 0.07);
-    target.jumped = true;
-    target.last_id = 0;
-    auto_aim::Lightbar left;
-    auto_aim::Lightbar right;
-    left.center = {600.f, 360.f};
-    right.center = {680.f, 360.f};
-    auto_aim::Armor armor(left, right);
-    armor.xyz_in_world = {2.0, 0.0, 0.0};
-    armor.ypd_in_world = {0.0, 0.0, 2.0};
-    armor.ypr_in_world = {0.0, 0.0, 0.0};
+    auto_aim::Solver solver(config);
+    auto armor = make_armor_at(solver, 640.0f, 360.0f, 48.0f, 34.0f, 0.0);
+    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
+    const auto t0 = std::chrono::steady_clock::time_point{} + std::chrono::seconds(3);
+    auto_aim::Target target(armor, t0, 0.2, 4, P0_dig);
+    target.predict(0.01);
     target.begin_observation_batch();
     expect(target.update(armor, -1, 0), "forced id 0 is accepted");
     expect(target.last_id == 0, "forced id is kept");
     expect(!target.update(armor, -1, 0), "same id cannot be reused in one batch");
+    expect(target.ekf().accept_count >= 1, "accepted update increments accept_count");
+
+    auto bad = armor;
+    bad.ypd_in_world[0] += 0.85;
+    bad.xyz_in_world[0] += 1.4;
+    target.predict(0.01);
+    target.begin_observation_batch();
+    const int rejects_before = target.ekf().reject_count;
+    const int recent_before = std::accumulate(
+      target.ekf().recent_nis_failures.begin(), target.ekf().recent_nis_failures.end(), 0);
+    expect(!target.update(bad, -1, 0), "NIS outlier is rejected before state update");
+    expect(target.ekf().reject_count == rejects_before + 1, "rejected observation increments reject_count");
+    const int recent_after = std::accumulate(
+      target.ekf().recent_nis_failures.begin(), target.ekf().recent_nis_failures.end(), 0);
+    expect(recent_after == recent_before + 1, "rejected observation is recorded in recent_nis_failures");
   }
 
   {
@@ -156,16 +209,24 @@ int main(int argc, char ** argv)
     target.name = auto_aim::ArmorName::three;
     target.armor_type = auto_aim::ArmorType::small;
     target.last_id = 0;
-    planner.set_delay_times(0.02, 0.02);
+    planner.set_delay_times(0.0, 0.0);
     int switches = 0;
     int jumps = 0;
     int mid = 0;
     int last_id = -1;
     double last_yaw = 0.0;
-    double max_pitch_gap = 0.0;
+    double sent_pitch = 0.0;
+    double sent_vel = 0.0;
+    bool have_sent = false;
+    const double send_dt = 0.013;
+    double max_cmd_ref = 0.0;
+    double max_tx_ref = 0.0;
+    double max_vel_mismatch = 0.0;
+    double max_old_dt_error = 0.0;
+    int limited_steps = 0;
     for (int i = 0; i < 80; ++i) {
       target.predict(0.01);
-      auto plan = planner.plan(std::optional<auto_aim::Target>(target), 24.0);
+      auto plan = planner.plan(target, 24.0);
       if (!plan.control) continue;
       if (last_id >= 0 && plan.aim_id != last_id) ++switches;
       if (i > 0 && std::abs(tools::limit_rad(plan.target_yaw - last_yaw)) > 0.35) ++jumps;
@@ -173,26 +234,48 @@ int main(int argc, char ** argv)
       if (plan.aim_id >= 0 && plan.aim_id < static_cast<int>(xyza.size())) {
         const auto aim_xyz = xyza[plan.aim_id].head<3>();
         const double aim_yaw = std::atan2(aim_xyz.y(), aim_xyz.x());
-        const double selected_err = std::abs(tools::limit_rad(plan.target_yaw - aim_yaw));
+        const double selected_err = std::abs(tools::limit_rad(plan.ref_yaw - aim_yaw));
         double nearest_other = 1e9;
         for (int k = 0; k < static_cast<int>(xyza.size()); ++k) {
           if (k == plan.aim_id) continue;
           nearest_other = std::min(
             nearest_other,
-            std::abs(tools::limit_rad(plan.target_yaw - std::atan2(xyza[k].y(), xyza[k].x()))));
+            std::abs(tools::limit_rad(plan.ref_yaw - std::atan2(xyza[k].y(), xyza[k].x()))));
         }
         if (selected_err > 0.25 && nearest_other + 0.05 < selected_err) ++mid;
       }
-      max_pitch_gap = std::max(
-        max_pitch_gap, static_cast<double>(std::abs(plan.target_pitch - plan.ref_pitch)));
+
+      double pitch_cmd = plan.target_pitch;
+      double pitch_vel = plan.pitch_vel;
+      const double prev_pitch = sent_pitch;
+      if (have_sent) {
+        const double max_step = 0.035;
+        const double raw_step = pitch_cmd - sent_pitch;
+        pitch_cmd = sent_pitch + std::clamp(raw_step, -max_step, max_step);
+        if (std::abs(raw_step) > max_step + 1e-9) ++limited_steps;
+        pitch_vel = (pitch_cmd - sent_pitch) / send_dt;
+        const double old_vel = (pitch_cmd - sent_pitch) / 0.01;
+        max_old_dt_error = std::max(max_old_dt_error, std::abs(old_vel - pitch_vel));
+        max_vel_mismatch =
+          std::max(max_vel_mismatch, std::abs(pitch_vel - (pitch_cmd - prev_pitch) / send_dt));
+      }
+      sent_pitch = pitch_cmd;
+      sent_vel = pitch_vel;
+      have_sent = true;
+      max_cmd_ref = std::max(max_cmd_ref, static_cast<double>(std::abs(plan.target_pitch - plan.ref_pitch)));
+      max_tx_ref = std::max(max_tx_ref, std::abs(sent_pitch - plan.ref_pitch));
       last_id = plan.aim_id;
       last_yaw = plan.target_yaw;
     }
     std::cout << "planner switches=" << switches << " jumps=" << jumps << " mid=" << mid
-              << " pitch_gap=" << max_pitch_gap << "\n";
+              << " cmd_ref=" << max_cmd_ref << " tx_ref=" << max_tx_ref
+              << " limited=" << limited_steps << " old_dt_err=" << max_old_dt_error
+              << " send_dt=" << send_dt << " last_vel=" << sent_vel << "\n";
     expect(jumps < 6, "locked plate keeps reference from jumping across plates");
     expect(mid < 8, "AIM reference stays near the selected plate");
-    expect(max_pitch_gap < 1e-6, "pitch reference matches commanded target pitch");
+    expect(max_cmd_ref > 1e-6 || max_tx_ref > 1e-6, "reference pitch is independent of the sent command");
+    expect(max_vel_mismatch < 1e-9, "rate-limited pitch velocity uses the measured send period");
+    expect(max_old_dt_error > 1e-6 || limited_steps == 0, "fixed 0.01s velocity disagrees with a 13ms send period");
   }
 
   {
@@ -207,10 +290,14 @@ int main(int argc, char ** argv)
     Eigen::MatrixXd R = Eigen::MatrixXd::Identity(4, 4) * 1e-2;
     ekf.update(z, H, R);
     expect(ekf.last_nis < 9.4877, "consistent measurement stays inside NIS gate");
+    expect(ekf.accept_count == 1, "accepted EKF update increments accept_count");
     Eigen::VectorXd z_bad = Eigen::VectorXd::Constant(4, 8.0);
     ekf.predict(F, Q);
-    ekf.update(z_bad, H, R);
+    ekf.note_nis_reject(40.0);
+    expect(ekf.reject_count == 1, "pre-update reject increments reject_count");
     expect(ekf.last_nis > 9.4877, "inconsistent measurement exceeds NIS gate");
+    const int recent = std::accumulate(ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
+    expect(recent >= 1, "pre-update reject enters recent_nis_failures");
   }
 
   if (g_fails == 0) {

@@ -2,6 +2,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <numeric>
 #include <tuple>
 #include <vector>
 
@@ -80,6 +81,7 @@ std::list<Target> Tracker::track(
   bool found;
   if (state_ == "lost") {
     found = set_target(armors, t);
+    if (found) reinit_count_++;
   }
 
   else {
@@ -105,8 +107,12 @@ std::list<Target> Tracker::track(
     return {};
   }
 
-  if (state_ == "lost") return {};
+  if (state_ == "lost") {
+    lost_count_++;
+    return {};
+  }
 
+  accept_count_++;
   std::list<Target> targets = {target_};
   return targets;
 }

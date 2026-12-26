@@ -1,5 +1,6 @@
 #include "extended_kalman_filter.hpp"
 
+#include <algorithm>
 #include <numeric>
 
 namespace tools
@@ -68,9 +69,11 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   const double nees_threshold = (x.rows() >= 11) ? 19.675 : 9.4877;
 
   if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
+  else data["nis_fail"] = 0;
   if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;
   total_count_++;
   last_nis = nis;
+  accept_count++;
 
   recent_nis_failures.push_back(nis > nis_threshold ? 1 : 0);
 
@@ -90,6 +93,21 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   data["recent_nis_failures"] = recent_rate;
 
   return x;
+}
+
+void ExtendedKalmanFilter::note_nis_reject(double nis)
+{
+  last_nis = nis;
+  data["nis"] = nis;
+  data["nis_fail"] = 1;
+  nis_count_++;
+  total_count_++;
+  reject_count++;
+  recent_nis_failures.push_back(1);
+  if (recent_nis_failures.size() > window_size) recent_nis_failures.pop_front();
+  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
+  data["recent_nis_failures"] =
+    static_cast<double>(recent_failures) / std::max<size_t>(1, recent_nis_failures.size());
 }
 
 }  // namespace tools

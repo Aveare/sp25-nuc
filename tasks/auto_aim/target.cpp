@@ -52,7 +52,12 @@ Target::Target(
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
 }
 
-Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4), used_ids_(4, 0)
+Target::Target(double x, double vyaw, double radius, double h)
+: jumped(true),
+  last_id(0),
+  armor_num_(4),
+  t_(std::chrono::steady_clock::now()),
+  used_ids_(4, 0)
 {
   Eigen::VectorXd x0{{x, 0, 0, 0, 0, 0, 0, vyaw, radius, 0, h}};
   Eigen::VectorXd P0_dig{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
@@ -77,6 +82,9 @@ void Target::predict(std::chrono::steady_clock::time_point t)
 
 void Target::predict(double dt)
 {
+  t_ += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    std::chrono::duration<double>(dt));
+
   // 状态转移矩阵
   // clang-format off
   Eigen::MatrixXd F{
@@ -280,9 +288,7 @@ bool Target::update_ypda(const Armor & armor, int id)
   const double nis = innov.transpose() * S.inverse() * innov;
   constexpr double nis_threshold = 9.4877;  // chi-square 4 DoF, 95%
   if (!std::isfinite(nis) || nis > nis_threshold) {
-    ekf_.last_nis = nis;
-    ekf_.data["nis"] = nis;
-    ekf_.data["nis_fail"] = 1;
+    ekf_.note_nis_reject(nis);
     return false;
   }
 
