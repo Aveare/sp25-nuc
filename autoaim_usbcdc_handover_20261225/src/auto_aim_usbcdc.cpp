@@ -33,12 +33,15 @@
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
 #include "tools/recorder.hpp"
+#include "tools/trajectory.hpp"
 #include "tools/yaml.hpp"
 
 #if __has_include("lightbar_pair.hpp")
 #include "lightbar_pair.hpp"
+#include "control_strategy.hpp"
 #else
 #include "src/lightbar_pair.hpp"
+#include "src/control_strategy.hpp"
 #endif
 
 const std::string keys =
@@ -47,7 +50,7 @@ const std::string keys =
 
 using namespace std::chrono_literals;
 
-constexpr const char * kBuildId = "usbcdc-1bbf38a-r2";
+constexpr const char * kBuildId = "usbcdc-da1e878-r4";
 
 struct PlanSnapshot
 {
@@ -61,6 +64,8 @@ struct PlanSnapshot
   float ref_pitch = 0;
   int plan_id = -1;
   double send_dt = 0.01;
+  double yaw_err = 0;
+  const char * ctrl_name = "IDLE";
   std::vector<Eigen::Vector4d> pred_xyza;
 };
 
@@ -142,6 +147,8 @@ struct ViewSnapshot
   std::vector<Eigen::Vector4d> pred_xyza;
   std::string build_id;
   bool runtime_ok = true;
+  double yaw_err = 0;
+  const char * ctrl_name = "IDLE";
 };
 
 static void draw_debug_view(
@@ -174,9 +181,9 @@ static void draw_debug_view(
     snap.use_lightbar_only ? "LIGHTBAR_1TO1" : "YOLO", snap.build_id,
     snap.runtime_ok ? "" : " | RUNTIME_MISMATCH");
   auto line2 = fmt::format(
-    "RX yaw={:.3f} pitch={:.3f} bspd={:.1f} | TX mode={} yaw={:.3f} pitch={:.3f} | REF yaw={:.3f} pitch={:.3f}",
+    "RX yaw={:.3f} pitch={:.3f} bspd={:.1f} | TX mode={} yaw={:.3f} pitch={:.3f} | REF yaw={:.3f} pitch={:.3f} | {} yaw_err={:.3f}",
     snap.gs.yaw, snap.gs.pitch, snap.gs.bullet_speed, snap.tx_mode, snap.cmd_yaw, snap.cmd_pitch,
-    snap.ref_yaw, snap.ref_pitch);
+    snap.ref_yaw, snap.ref_pitch, snap.ctrl_name, snap.yaw_err);
   auto line_t = fmt::format(
     "dt cap:{:.1f} pose:{:.1f} det:{:.1f} trk:{:.1f} ctrl:{:.1f} draw:{:.1f} e2e:{:.1f}ms dly:{:.0f}ms",
     snap.timing.capture_ms, snap.timing.pose_ms, snap.timing.detect_ms, snap.timing.track_ms,
@@ -220,9 +227,10 @@ static void draw_debug_view(
           in_view = true;
       }
       if (!in_view) continue;
-      cv::Scalar box_color = (static_cast<int>(idx) == tgt.last_id) ? cv::Scalar(0, 255, 255)
-                                                                   : cv::Scalar(255, 200, 0);
-      cv::polylines(show, pts, true, box_color, 2);
+      cv::Scalar box_color = (static_cast<int>(idx) == snap.plan_id) ? cv::Scalar(0, 255, 255)
+                                                                    : cv::Scalar(255, 200, 0);
+      const int box_thick = (static_cast<int>(idx) == snap.plan_id) ? 3 : 2;
+      cv::polylines(show, pts, true, box_color, box_thick);
       tools::draw_text(
         show, fmt::format("#{}", idx), cv::Point(pts[0].x, std::max(20, pts[0].y - 6)), box_color,
         0.6, 2);
@@ -234,27 +242,6 @@ static void draw_debug_view(
     auto ekf_x = snap.targets.front().ekf_x();
     double d = std::sqrt(ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2] + ekf_x[4] * ekf_x[4]);
     if (d > 0.3 && d < 12.0) proj_dist = d;
-  }
-  if (!snap.targets.empty() && !snap.pred_xyza.empty()) {
-    const auto & pred = snap.targets.front();
-    const auto & pred_list = snap.pred_xyza;
-    for (std::size_t idx = 0; idx < pred_list.size(); ++idx) {
-      const auto & xyza = pred_list[idx];
-      auto pts_f = solver.reproject_armor(xyza.head<3>(), xyza[3], pred.armor_type, pred.name);
-      if (pts_f.size() != 4) continue;
-      std::vector<cv::Point> pts;
-      bool in_view = false;
-      for (const auto & p : pts_f) {
-        pts.emplace_back(cv::Point(cvRound(p.x), cvRound(p.y)));
-        if (p.x >= -200 && p.x < show.cols + 200 && p.y >= -200 && p.y < show.rows + 200)
-          in_view = true;
-      }
-      if (!in_view) continue;
-      cv::polylines(show, pts, true, cv::Scalar(255, 0, 255), 2);
-      tools::draw_text(
-        show, fmt::format("P{}", idx), cv::Point(pts[0].x, std::max(20, pts[0].y - 6)),
-        cv::Scalar(255, 0, 255), 0.55, 2);
-    }
   }
   auto yaw_pitch_to_world = [&](double y, double p, double dist) {
     return cv::Point3f(
@@ -334,6 +321,8 @@ int main(int argc, char * argv[])
   double lb_max_sr = yaml["lightbar_max_side_ratio"].as<double>(1.8);
   double lb_max_ad = yaml["lightbar_max_angle_diff"].as<double>(20.0);
   double lb_max_re = yaml["lightbar_max_rect_err"].as<double>(30.0);
+  const double yaw_offset = yaml["yaw_offset"].as<double>(-0.8) / 57.3;
+  const double pitch_offset = yaml["pitch_offset"].as<double>(-1.0) / 57.3;
 
   tools::Exiter exiter;
   tools::Plotter plotter;
@@ -354,6 +343,7 @@ int main(int argc, char * argv[])
     std::optional<auto_aim::Target> target;
     std::chrono::steady_clock::time_point t{};
     uint64_t seq = 0;
+    std::vector<std::pair<int, Eigen::Vector3d>> observations;
   };
   tools::ThreadSafeQueue<TimedTarget, true> target_queue(1);
   target_queue.push(TimedTarget{});
@@ -392,9 +382,16 @@ int main(int argc, char * argv[])
   auto plan_thread = std::thread([&]() {
     double sent_pitch = 0.0;
     double sent_pitch_vel = 0.0;
+    double sent_yaw = 0.0;
     bool have_sent_pitch = false;
+    bool have_sent_yaw = false;
+    int last_aim_id = -1;
+    ControlStrategy strategy;
     auto last_send = std::chrono::steady_clock::now();
     auto publish_idle = [&]() {
+      strategy.reset();
+      last_aim_id = -1;
+      have_sent_yaw = false;
       std::lock_guard<std::mutex> lock(plan_mutex);
       plan_snap = PlanSnapshot{};
     };
@@ -427,27 +424,95 @@ int main(int argc, char * argv[])
         auto gs = gimbal.state();
         auto plan = planner.plan(item.target, gs.bullet_speed);
 
+        CtrlInputs ctrl_in;
+        ctrl_in.have_target = item.target.has_value();
+        ctrl_in.plan_control = plan.control;
+        ctrl_in.armor_count = item.target.has_value() ? 1 : 0;
+        if (item.target.has_value()) {
+          int visible = 0;
+          for (const auto & xyza : item.target->armor_xyza_list()) {
+            const double facing = std::abs(tools::limit_rad(
+              xyza[3] - std::atan2(item.target->ekf_x()[2], item.target->ekf_x()[0])));
+            if (facing < 1.2) ++visible;
+          }
+          ctrl_in.armor_count = std::max(1, visible);
+          ctrl_in.yaw_rate = item.target->ekf_x()[7];
+          ctrl_in.jumped = item.target->jumped;
+        }
+        ctrl_in.aim_id = plan.aim_id;
+        ctrl_in.last_aim_id = last_aim_id;
+        ctrl_in.yaw_err = tools::limit_rad(plan.target_yaw - gs.yaw);
+        ctrl_in.pitch_err = plan.target_pitch - gs.pitch;
+        const CtrlDecision decision = strategy.decide(ctrl_in);
+
         io::VisionToGimbal cmd{};
         cmd.head[0] = 'S';
         cmd.head[1] = 'P';
         bool fire = false;
-        if (!plan.control) {
+        if (!plan.control || decision.policy == CtrlPolicy::Idle) {
           cmd.mode = SP_CMD_IDLE;
           planner.reset();
           have_sent_pitch = false;
           sent_pitch_vel = 0.0;
+          have_sent_yaw = false;
         } else if (small_yaw_only) {
           cmd.mode = fire ? SP_CMD_SMALL_YAW_FIRE : SP_CMD_SMALL_YAW_ONLY;
         } else {
           cmd.mode = fire ? SP_CMD_CTRL_FIRE : SP_CMD_CTRL_NO_FIRE;
         }
-        cmd.yaw = plan.target_yaw;
-        cmd.yaw_vel = plan.yaw_vel;
-        cmd.yaw_acc = plan.yaw_acc;
+
         const auto send_now = std::chrono::steady_clock::now();
         double send_dt = tools::delta_time(send_now, last_send);
         if (send_dt < 0.004 || send_dt > 0.050) send_dt = 0.01;
-        double pitch_cmd = plan.target_pitch;
+        Eigen::Vector3d box_xyz = Eigen::Vector3d::Zero();
+        bool have_box = false;
+        if (item.target.has_value() && plan.aim_id >= 0) {
+          for (const auto & obs : item.observations) {
+            if (obs.first == plan.aim_id) {
+              box_xyz = obs.second;
+              have_box = true;
+              break;
+            }
+          }
+          if (!have_box) {
+            const auto xyza_list = item.target->armor_xyza_list();
+            if (plan.aim_id < static_cast<int>(xyza_list.size())) {
+              box_xyz = xyza_list[plan.aim_id].head<3>();
+              have_box = true;
+            }
+          }
+        }
+
+        double box_yaw = plan.target_yaw;
+        double box_pitch = plan.target_pitch;
+        if (have_box) {
+          double bspd = gs.bullet_speed;
+          if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
+          const double horiz = box_xyz.head<2>().norm();
+          tools::Trajectory bullet_traj(bspd, horiz, box_xyz.z());
+          if (!bullet_traj.unsolvable) {
+            box_yaw = tools::limit_rad(std::atan2(box_xyz.y(), box_xyz.x()) + yaw_offset);
+            box_pitch = -bullet_traj.pitch - pitch_offset;
+          }
+        }
+
+        double yaw_cmd = box_yaw;
+        double yaw_vel = plan.yaw_vel;
+        double yaw_acc = plan.yaw_acc;
+        if (decision.move_yaw && have_sent_yaw) {
+          const double max_yaw_step = 0.040;
+          const double prev_yaw = sent_yaw;
+          yaw_cmd = prev_yaw + std::clamp(
+            tools::limit_rad(box_yaw - prev_yaw), -max_yaw_step, max_yaw_step);
+          yaw_vel = tools::limit_rad(yaw_cmd - prev_yaw) / send_dt;
+        }
+        sent_yaw = yaw_cmd;
+        have_sent_yaw = plan.control;
+        last_aim_id = plan.aim_id;
+        cmd.yaw = static_cast<float>(yaw_cmd);
+        cmd.yaw_vel = static_cast<float>(yaw_vel);
+        cmd.yaw_acc = static_cast<float>(yaw_acc);
+        double pitch_cmd = box_pitch;
         double pitch_vel = plan.pitch_vel;
         double pitch_acc = plan.pitch_acc;
         if (have_sent_pitch) {
@@ -468,24 +533,17 @@ int main(int argc, char * argv[])
         PlanSnapshot next;
         next.seq = item.seq;
         next.tx_mode = cmd.mode;
-        next.cmd_yaw = plan.target_yaw;
+        next.cmd_yaw = static_cast<float>(yaw_cmd);
         next.cmd_pitch = static_cast<float>(pitch_cmd);
+        next.yaw_err = ctrl_in.yaw_err;
+        next.ctrl_name = decision.name;
         next.cmd_pitch_vel = static_cast<float>(pitch_vel);
         next.cmd_pitch_acc = static_cast<float>(pitch_acc);
-        next.ref_yaw = plan.ref_yaw;
-        next.ref_pitch = plan.ref_pitch;
+        next.ref_yaw = static_cast<float>(box_yaw);
+        next.ref_pitch = static_cast<float>(box_pitch);
         next.plan_id = plan.aim_id;
         next.send_dt = send_dt;
-        if (item.target.has_value()) {
-          auto pred = *item.target;
-          double bspd = gs.bullet_speed;
-          if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
-          const auto ekf_x = pred.ekf_x();
-          double dist = std::sqrt(ekf_x[0] * ekf_x[0] + ekf_x[2] * ekf_x[2] + ekf_x[4] * ekf_x[4]);
-          if (dist < 0.3 || dist > 12.0) dist = 2.0;
-          pred.predict(delay + dist / bspd);
-          next.pred_xyza = pred.armor_xyza_list();
-        }
+        next.yaw_err = tools::limit_rad(box_yaw - gs.yaw);
         {
           std::lock_guard<std::mutex> lock(plan_mutex);
           plan_snap = std::move(next);
@@ -556,6 +614,9 @@ int main(int argc, char * argv[])
       item.t = t;
       item.seq = frame_seq;
       if (!targets.empty()) item.target = targets.front();
+      for (const auto & armor : armors) {
+        if (armor.id >= 0) item.observations.emplace_back(armor.id, armor.xyz_in_world);
+      }
       target_queue.push(item);
     } else {
       target_queue.clear();
@@ -647,6 +708,8 @@ int main(int argc, char * argv[])
       snap.ref_pitch = plan_copy.ref_pitch;
       snap.obs_id = obs_id;
       snap.plan_id = plan_copy.plan_id;
+      snap.yaw_err = plan_copy.yaw_err;
+      snap.ctrl_name = plan_copy.ctrl_name;
       snap.px_dx = px_dx;
       snap.px_dy = px_dy;
       snap.seq = frame_seq;

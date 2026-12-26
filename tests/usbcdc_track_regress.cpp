@@ -9,6 +9,7 @@
 
 #include <opencv2/opencv.hpp>
 
+#include "control_strategy.hpp"
 #include "lightbar_pair.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/solver.hpp"
@@ -298,6 +299,47 @@ int main(int argc, char ** argv)
     expect(ekf.last_nis > 9.4877, "inconsistent measurement exceeds NIS gate");
     const int recent = std::accumulate(ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
     expect(recent >= 1, "pre-update reject enters recent_nis_failures");
+  }
+
+  {
+    ControlStrategy strategy;
+    CtrlInputs in;
+    auto idle = strategy.decide(in);
+    expect(idle.policy == CtrlPolicy::Idle && !idle.move_yaw, "no target stays idle");
+
+    in.have_target = true;
+    in.plan_control = true;
+    in.armor_count = 1;
+    in.aim_id = 0;
+    in.last_aim_id = 0;
+    in.yaw_err = 0.010;
+    in.yaw_rate = 0.2;
+    auto follow = strategy.decide(in);
+    expect(
+      follow.policy == CtrlPolicy::SmallYawTrack && follow.move_yaw && follow.move_pitch,
+      "live target keeps following the current target box");
+
+    in.yaw_err = 0.080;
+    auto single_off = strategy.decide(in);
+    expect(single_off.move_yaw && single_off.move_pitch, "offset target box still moves yaw and pitch");
+
+    strategy.reset();
+    in.armor_count = 2;
+    in.yaw_err = 0.010;
+    in.yaw_rate = 0.2;
+    auto multi_slow = strategy.decide(in);
+    expect(multi_slow.move_yaw, "multi plate target still follows the current box");
+
+    in.yaw_rate = 4.5;
+    auto multi_spin = strategy.decide(in);
+    expect(multi_spin.move_yaw, "spinning multi plate requires yaw");
+
+    in.yaw_rate = 0.2;
+    in.yaw_err = 0.010;
+    in.last_aim_id = 0;
+    in.aim_id = 1;
+    auto switched = strategy.decide(in);
+    expect(switched.move_yaw, "plate switch keeps following the new target box");
   }
 
   if (g_fails == 0) {
