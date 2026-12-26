@@ -26,12 +26,20 @@
 
 ## GitHub 拉取或检查结果
 
-- `git fetch --prune origin` 失败：连接被重置
-- 本地 `HEAD=da1e878`，上次已知 `origin/mmwl=1bbf38a`
+- 提交并推送后，`HEAD=5b6fd43`，`origin/mmwl=5b6fd43`
+- 部署前再次 `git fetch` 时连接被重置，但本地记录的远端仍是 `5b6fd43`
 
 ## 构建与测试结果
 
-本机 `usbcdc_track_regress` 全部通过。NUC `192.168.1.50` 和 `192.168.1.200` 当前 ping 不通，尚未部署，也还没有重新打开摄像头核对落点。
+本机 `usbcdc_track_regress` 全部通过。NUC 已编译并重启：
+
+- 构建号 `usbcdc-da1e878-r4`
+- 运行文件与磁盘文件一致
+- 画面不再绘制紫色 `P0~P3`
+- 策略显示 `FOLLOW_BOX`
+- 复测帧里，红色 `AIM` 和青色 `REF` 落在当前黄色目标框内
+- 帧率大约 `88~101 FPS`
+- `RX yaw/pitch` 仍几乎不跟随 `TX`，炮口实际跟随还要看下位机是否执行 `mode=3`
 
 ## 已知风险和回退方式
 
