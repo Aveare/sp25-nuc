@@ -55,7 +55,7 @@ judge_distance: 2 #距离判断阈值
 auto_fire: false
 
 camera_name: "hikrobot"
-exposure_ms: 4
+exposure_ms: 2.5
 gain: 16.9
 vid_pid: "2bdf:0001"
 
