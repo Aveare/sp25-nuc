@@ -20,6 +20,10 @@ public:
   Tracker(const std::string & config_path, Solver & solver);
 
   std::string state() const;
+  int take_outlier_rejects();
+  int lost_count() const { return lost_count_; }
+  int reinit_count() const { return reinit_count_; }
+  int accept_count() const { return accept_count_; }
 
   std::list<Target> track(
     std::list<Armor> & armors, std::chrono::steady_clock::time_point t,
@@ -36,6 +40,10 @@ private:
   int max_temp_lost_count_;
   int detect_count_;
   int temp_lost_count_;
+  int outlier_reject_count_ = 0;
+  int lost_count_ = 0;
+  int reinit_count_ = 0;
+  int accept_count_ = 0;
   int outpost_max_temp_lost_count_;
   int normal_temp_lost_count_;
   std::string state_, pre_state_;

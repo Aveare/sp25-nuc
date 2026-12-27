@@ -28,6 +28,9 @@ struct Plan
   float pitch;
   float pitch_vel;
   float pitch_acc;
+  int aim_id = -1;
+  float ref_yaw = 0;
+  float ref_pitch = 0;
 };
 
 class Planner
@@ -38,12 +41,15 @@ public:
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
+  void set_delay_times(double low_speed_delay_time, double high_speed_delay_time);
+  void reset();
 
 private:
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
+  double coming_angle_, leaving_angle_;
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;
@@ -51,8 +57,14 @@ private:
   void setup_yaw_solver(const std::string & config_path);
   void setup_pitch_solver(const std::string & config_path);
 
+  Eigen::Vector4d select_aim_armor(const Target & target) const;
+  int select_aim_armor_id(const Target & target) const;
+  Eigen::Vector4d armor_by_id(const Target & target, int id) const;
   Eigen::Matrix<double, 2, 1> aim(const Target & target, double bullet_speed);
   Trajectory get_trajectory(Target & target, double yaw0, double bullet_speed);
+
+  int locked_aim_id_ = -1;
+  int last_aim_id_ = -1;
 };
 
 }  // namespace auto_aim

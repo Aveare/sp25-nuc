@@ -104,6 +104,10 @@ target_link_libraries(planner_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim too
 add_executable(planner_test_offline tests/planner_test_offline.cpp)
 target_link_libraries(planner_test_offline ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
 
+add_executable(usbcdc_track_regress tests/usbcdc_track_regress.cpp)
+target_include_directories(usbcdc_track_regress PRIVATE ${PROJECT_SOURCE_DIR}/autoaim_usbcdc_handover_20261225/src)
+target_link_libraries(usbcdc_track_regress ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+
 # 检查 ROS 环境
 find_package(ament_cmake QUIET)
 find_package(rclcpp QUIET)

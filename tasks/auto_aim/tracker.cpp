@@ -2,7 +2,9 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <numeric>
 #include <tuple>
+#include <vector>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -27,6 +29,13 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
 }
 
 std::string Tracker::state() const { return state_; }
+
+int Tracker::take_outlier_rejects()
+{
+  int count = outlier_reject_count_;
+  outlier_reject_count_ = 0;
+  return count;
+}
 
 std::list<Target> Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, bool use_enemy_color)
@@ -72,6 +81,7 @@ std::list<Target> Tracker::track(
   bool found;
   if (state_ == "lost") {
     found = set_target(armors, t);
+    if (found) reinit_count_++;
   }
 
   else {
@@ -97,8 +107,12 @@ std::list<Target> Tracker::track(
     return {};
   }
 
-  if (state_ == "lost") return {};
+  if (state_ == "lost") {
+    lost_count_++;
+    return {};
+  }
 
+  accept_count_++;
   std::list<Target> targets = {target_};
   return targets;
 }
@@ -285,6 +299,9 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   if (found_count == 0) return false;
 
+  int accepted = 0;
+  const auto predicted = target_.armor_xyza_list();
+  std::vector<Armor *> gated;
   for (auto & armor : armors) {
     if (
       armor.name != target_.name || armor.type != target_.armor_type
@@ -294,9 +311,51 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
     solver_.solve(armor);
 
-    target_.update(armor);
+    int best_id = -1;
+    double best_cost = 1e9;
+    for (int id = 0; id < static_cast<int>(predicted.size()); ++id) {
+      const auto & xyza = predicted[id];
+      const double dist = (armor.xyz_in_world - xyza.head<3>()).norm();
+      const double yaw = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3]));
+      if (dist > 0.28 || yaw > 0.90) continue;
+      const double cost = dist + 0.15 * yaw;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best_id = id;
+      }
+    }
+
+    // Reject detections that cannot belong to one predicted plate.
+    if (best_id < 0) {
+      outlier_reject_count_++;
+      continue;
+    }
+
+    armor.id = best_id;
+    gated.push_back(&armor);
   }
 
+  target_.begin_observation_batch();
+  const int order = target_.height_order();
+  if (
+    gated.size() == 2 && order != 0 &&
+    std::abs(gated[0]->xyz_in_world[2] - gated[1]->xyz_in_world[2]) > 0.04) {
+    Armor * higher = gated[0]->xyz_in_world[2] >= gated[1]->xyz_in_world[2] ? gated[0] : gated[1];
+    Armor * lower = higher == gated[0] ? gated[1] : gated[0];
+    const int high_parity = order > 0 ? 1 : 0;
+    if (target_.update(*higher, high_parity, higher->id)) accepted++;
+    else outlier_reject_count_++;
+    if (target_.update(*lower, 1 - high_parity, lower->id)) accepted++;
+    else outlier_reject_count_++;
+  } else {
+    for (auto * armor : gated) {
+      if (target_.update(*armor, -1, armor->id)) accepted++;
+      else outlier_reject_count_++;
+    }
+  }
+
+  if (accepted == 0) return false;
+  target_.clamp_geometry();
   return true;
 }
 

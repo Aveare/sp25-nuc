@@ -42,6 +42,10 @@ public:
   std::deque<int> recent_nis_failures{0};
   size_t window_size = 100;
   double last_nis;
+  int accept_count = 0;
+  int reject_count = 0;
+
+  void note_nis_reject(double nis);
 
 private:
   Eigen::MatrixXd I;

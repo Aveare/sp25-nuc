@@ -1,5 +1,6 @@
 #include "planner.hpp"
 
+#include <cmath>
 #include <vector>
 
 #include "tools/math_tools.hpp"
@@ -10,6 +11,7 @@ using namespace std::chrono_literals;
 
 namespace auto_aim
 {
+
 Planner::Planner(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
@@ -19,9 +21,96 @@ Planner::Planner(const std::string & config_path)
   decision_speed_ = tools::read<double>(yaml, "decision_speed");
   high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
   low_speed_delay_time_ = tools::read<double>(yaml, "low_speed_delay_time");
+  coming_angle_ = tools::read<double>(yaml, "comming_angle") / 57.3;
+  leaving_angle_ = tools::read<double>(yaml, "leaving_angle") / 57.3;
 
   setup_yaw_solver(config_path);
   setup_pitch_solver(config_path);
+}
+
+int Planner::select_aim_armor_id(const Target & target) const
+{
+  const auto xyza_list = target.armor_xyza_list();
+  if (xyza_list.empty()) return -1;
+  if (!target.jumped) return 0;
+
+  const Eigen::VectorXd ekf_x = target.ekf_x();
+  const double center_yaw = std::atan2(ekf_x[2], ekf_x[0]);
+  const double yaw_rate = ekf_x[7];
+
+  int best_id = 0;
+  double best_cost = 1e10;
+  int incoming_id = -1;
+  double incoming_cost = 1e10;
+
+  for (int i = 0; i < static_cast<int>(xyza_list.size()); i++) {
+    const double delta = tools::limit_rad(xyza_list[i][3] - center_yaw);
+    const double abs_delta = std::abs(delta);
+
+    if (std::abs(yaw_rate) <= 1.0) {
+      if (abs_delta > 60.0 / 57.3) continue;
+      if (abs_delta < best_cost) {
+        best_cost = abs_delta;
+        best_id = i;
+      }
+      continue;
+    }
+
+    const bool leaving =
+      (yaw_rate > 0.0 && delta > leaving_angle_) || (yaw_rate < 0.0 && delta < -leaving_angle_);
+    if (!leaving && abs_delta <= coming_angle_ && abs_delta < best_cost) {
+      best_cost = abs_delta;
+      best_id = i;
+    }
+
+    // After the front plate passes the leaving angle, take the next plate
+    // that is rotating toward the camera, even if it is still outside the
+    // coming window. Waiting for a pure facing score keeps aim on a plate
+    // that can no longer be hit.
+    const bool incoming = (yaw_rate > 0.0 && delta < 0.0) || (yaw_rate < 0.0 && delta > 0.0);
+    if (incoming && abs_delta < 90.0 / 57.3 && abs_delta < incoming_cost) {
+      incoming_cost = abs_delta;
+      incoming_id = i;
+    }
+  }
+
+  int chosen = best_id;
+  if (best_cost >= 1e9) {
+    if (incoming_id >= 0) chosen = incoming_id;
+    else {
+      for (int i = 0; i < static_cast<int>(xyza_list.size()); i++) {
+        const double abs_delta = std::abs(tools::limit_rad(xyza_list[i][3] - center_yaw));
+        if (abs_delta < best_cost) {
+          best_cost = abs_delta;
+          best_id = i;
+        }
+      }
+      chosen = best_id;
+    }
+  }
+
+  // Keep the previous plate while it is still inside the leaving window so a
+  // single noisy frame cannot jump the reference onto the next plate and back.
+  if (last_aim_id_ >= 0 && last_aim_id_ < static_cast<int>(xyza_list.size()) && chosen != last_aim_id_) {
+    const double last_delta = tools::limit_rad(xyza_list[last_aim_id_][3] - center_yaw);
+    const bool last_leaving =
+      (yaw_rate > 0.0 && last_delta > leaving_angle_) ||
+      (yaw_rate < 0.0 && last_delta < -leaving_angle_);
+    if (!last_leaving && std::abs(last_delta) <= coming_angle_) chosen = last_aim_id_;
+  }
+  return chosen;
+}
+
+Eigen::Vector4d Planner::armor_by_id(const Target & target, int id) const
+{
+  const auto xyza_list = target.armor_xyza_list();
+  if (id < 0 || id >= static_cast<int>(xyza_list.size())) return Eigen::Vector4d::Zero();
+  return xyza_list[id];
+}
+
+Eigen::Vector4d Planner::select_aim_armor(const Target & target) const
+{
+  return armor_by_id(target, select_aim_armor_id(target));
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
@@ -32,23 +121,21 @@ Plan Planner::plan(Target target, double bullet_speed)
   }
 
   // 1. Predict fly_time
-  Eigen::Vector3d xyz;
-  auto min_dist = 1e10;
-  for (auto & xyza : target.armor_xyza_list()) {
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
-    }
-  }
+  locked_aim_id_ = select_aim_armor_id(target);
+  const Eigen::Vector4d aim_armor = armor_by_id(target, locked_aim_id_);
+  Eigen::Vector3d xyz = aim_armor.head<3>();
+  auto min_dist = xyz.head<2>().norm();
   auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
   target.predict(bullet_traj.fly_time);
+  locked_aim_id_ = select_aim_armor_id(target);
 
   // 2. Get trajectory
   double yaw0;
   Trajectory traj;
+  Eigen::Matrix<double, 2, 1> ballistic;
   try {
-    yaw0 = aim(target, bullet_speed)(0);
+    ballistic = aim(target, bullet_speed);
+    yaw0 = ballistic(0);
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
@@ -83,6 +170,12 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
+  plan.aim_id = locked_aim_id_;
+  // Keep the ballistic aim as the reference. The trajectory midpoint is the
+  // command that will be rate-limited before USB-CDC send.
+  plan.ref_yaw = static_cast<float>(ballistic(0));
+  plan.ref_pitch = static_cast<float>(ballistic(1));
+  last_aim_id_ = locked_aim_id_;
 
   auto shoot_offset_ = 2;
   plan.fire =
@@ -91,6 +184,18 @@ Plan Planner::plan(Target target, double bullet_speed)
       traj(2, HALF_HORIZON + shoot_offset_) -
         pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
   return plan;
+}
+
+void Planner::set_delay_times(double low_speed_delay_time, double high_speed_delay_time)
+{
+  low_speed_delay_time_ = low_speed_delay_time;
+  high_speed_delay_time_ = high_speed_delay_time;
+}
+
+void Planner::reset()
+{
+  locked_aim_id_ = -1;
+  last_aim_id_ = -1;
 }
 
 Plan Planner::plan(std::optional<Target> target, double bullet_speed)
@@ -155,19 +260,12 @@ void Planner::setup_pitch_solver(const std::string & config_path)
 
 Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_speed)
 {
-  Eigen::Vector3d xyz;
-  double yaw;
-  auto min_dist = 1e10;
-
-  for (auto & xyza : target.armor_xyza_list()) {
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
-      yaw = xyza[3];
-    }
-  }
-  debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
+  const int aim_id = locked_aim_id_ >= 0 ? locked_aim_id_ : select_aim_armor_id(target);
+  const Eigen::Vector4d aim_armor = armor_by_id(target, aim_id);
+  Eigen::Vector3d xyz = aim_armor.head<3>();
+  double yaw = aim_armor[3];
+  auto min_dist = xyz.head<2>().norm();
+  debug_xyza = aim_armor;
 
   auto azim = std::atan2(xyz.y(), xyz.x());
   auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
