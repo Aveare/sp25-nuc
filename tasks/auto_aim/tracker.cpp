@@ -59,15 +59,8 @@ std::list<Target> Tracker::track(
   //            solver_.oupost_reprojection_error(a, -15 * CV_PI / 180.0);
   // });
 
-  // 优先选择靠近图像中心的装甲板
-  // Sort candidates by distance to the frame centre.
-  //
-  // The centre used to be hard-coded to (1440/2, 1080/2) while the Hikrobot
-  // camera streams 1280x720, so this ordering pointed at the wrong pixel and
-  // target selection locked onto off-centre clutter.
-  // Center is now derived from the armor itself is not possible here, so we use
-  // a static cache updated from the first frame we see.
-  static cv::Point2f img_center(1280.0f / 2, 720.0f / 2);
+  // Match the full-sensor 1440x1080 Hikrobot stream (consistent with line 141)
+  static cv::Point2f img_center(1440.0f / 2, 1080.0f / 2);
   armors.sort([](const Armor & a, const Armor & b) {
     auto distance_1 = cv::norm(a.center - img_center);
     auto distance_2 = cv::norm(b.center - img_center);
