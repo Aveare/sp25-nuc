@@ -1,5 +1,6 @@
-# SP original 29/43-byte frames over USB CDC. Camera/extrinsics remain EXAMPLES.
-# Interface test: firmware remains IDLE; motor/fire policies are not connected.
+# SP original 29/43-byte frames over USB CDC.
+# Intrinsics calibrated 2026-11-26 (1440x1080, MV-CS016-10UC DB1993052, RMS 0.36224px).
+# Fire remains locked in code (bool fire = false) until bench/live validation completes.
 enemy_color: "blue"
 # enemy_color: "blue"
 
@@ -63,7 +64,7 @@ vid_pid: "2bdf:0001"
 #  0  0  1
 R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
-# 重投影误差: 0.1820px
+# 重投影误差: 0.36224px (2026-11-26, 1440x1080, 91/96 frames, 5-fold mean 0.34823px)
 camera_matrix: [2420.406021, 0.0, 715.737041, 0.0, 2418.567995, 536.262617, 0.0, 0.0, 1.0]
 distort_coeffs: [-0.035353156, 0.162902640, -0.003264080, -0.002689476, 0.0]
 
@@ -108,3 +109,16 @@ lightbar_max_side_ratio: 1.8
 lightbar_max_angle_diff: 20
 lightbar_max_rect_err: 30
 use_lightbar_cls: true
+
+#####-----跟踪控制防抖参数（免重编调参，默认值等于 r6 实测基线）-----#####
+yaw_alpha: 0.80           # Yaw 单拍比例增益 [0.05, 1.0]
+yaw_deadzone_rad: 0.004   # Yaw 死区 (~0.23 deg) [0.0, 0.05]
+yaw_max_step_rad: 0.045   # Yaw 单拍最大步长 (~2.6 deg/tick) [0.005, 0.25]
+yaw_vel_lpf: 0.45         # Yaw 速度低通系数 [0.05, 1.0]
+yaw_max_vel_rad_s: 4.0    # Yaw 速度限幅 (rad/s) [0.5, 12.0]
+
+pitch_alpha: 0.18         # Pitch 单拍比例增益 [0.05, 1.0]
+pitch_deadzone_rad: 0.006 # Pitch 死区 (~0.34 deg) [0.0, 0.05]
+pitch_max_step_rad: 0.010 # Pitch 单拍最大步长 (~0.57 deg/tick) [0.002, 0.15]
+pitch_vel_lpf: 0.30       # Pitch 速度低通系数 [0.05, 1.0]
+pitch_max_vel_rad_s: 1.5  # Pitch 速度限幅 (rad/s) [0.2, 8.0]

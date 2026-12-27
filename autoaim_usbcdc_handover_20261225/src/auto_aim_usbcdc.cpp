@@ -51,7 +51,7 @@ const std::string keys =
 
 using namespace std::chrono_literals;
 
-constexpr const char * kBuildId = "usbcdc-876f734-r6";
+constexpr const char * kBuildId = "usbcdc-main-r7";
 
 struct PlanSnapshot
 {
@@ -323,6 +323,21 @@ int main(int argc, char * argv[])
   const double yaw_offset = yaml["yaw_offset"].as<double>(-0.8) / 57.3;
   const double pitch_offset = yaml["pitch_offset"].as<double>(-1.0) / 57.3;
 
+  // Yaw/Pitch anti-shake & rate-limit tuning parameters (defaults match 165fps baseline)
+  const double yaw_alpha = std::clamp(yaml["yaw_alpha"].as<double>(0.80), 0.05, 1.0);
+  const double yaw_deadzone_rad = std::clamp(yaml["yaw_deadzone_rad"].as<double>(0.004), 0.0, 0.05);
+  const double yaw_max_step_rad =
+    std::clamp(yaml["yaw_max_step_rad"].as<double>(0.045), 0.005, 0.25);
+  const double yaw_vel_lpf = std::clamp(yaml["yaw_vel_lpf"].as<double>(0.45), 0.05, 1.0);
+  const double yaw_max_vel = std::clamp(yaml["yaw_max_vel_rad_s"].as<double>(4.0), 0.5, 12.0);
+  const double pitch_alpha = std::clamp(yaml["pitch_alpha"].as<double>(0.18), 0.05, 1.0);
+  const double pitch_deadzone_rad =
+    std::clamp(yaml["pitch_deadzone_rad"].as<double>(0.006), 0.0, 0.05);
+  const double pitch_max_step_rad =
+    std::clamp(yaml["pitch_max_step_rad"].as<double>(0.010), 0.002, 0.15);
+  const double pitch_vel_lpf = std::clamp(yaml["pitch_vel_lpf"].as<double>(0.30), 0.05, 1.0);
+  const double pitch_max_vel = std::clamp(yaml["pitch_max_vel_rad_s"].as<double>(1.5), 0.2, 8.0);
+
   tools::Exiter exiter;
   tools::Plotter plotter;
   std::unique_ptr<tools::Recorder> recorder;
@@ -392,8 +407,6 @@ int main(int argc, char * argv[])
   std::atomic<double> last_e2e_ms{0.0};
   std::atomic<int64_t> last_image_ns{0};
 
-  double last_draw_ms = 0.0;
-
   std::string runtime_detail = "n/a";
   bool runtime_ok = true;
 #ifdef __linux__
@@ -411,6 +424,11 @@ int main(int argc, char * argv[])
     "(thr={:.0f}, minL={:.0f}, ar<{:.1f}, sr<{:.2f}, ad<{:.0f}, re<{:.0f})",
     small_yaw_only, use_lightbar_only, enable_debug_view, enable_auto_delay, enemy_str, lb_threshold,
     lb_min_len, lb_max_ar, lb_max_sr, lb_max_ad, lb_max_re);
+  tools::logger()->info(
+    "[USB-CDC] ctrl yaw(a={:.2f} dz={:.4f} step={:.4f} lpf={:.2f} vmax={:.1f}) "
+    "pitch(a={:.2f} dz={:.4f} step={:.4f} lpf={:.2f} vmax={:.1f})",
+    yaw_alpha, yaw_deadzone_rad, yaw_max_step_rad, yaw_vel_lpf, yaw_max_vel, pitch_alpha,
+    pitch_deadzone_rad, pitch_max_step_rad, pitch_vel_lpf, pitch_max_vel);
 
   auto plan_thread = std::thread([&]() {
     double sent_pitch = 0.0;
@@ -540,15 +558,15 @@ int main(int argc, char * argv[])
           const double dt_safe = std::max(send_dt, 0.005);
           const double prev_yaw = sent_yaw;
           const double err = tools::limit_rad(yaw_target - prev_yaw);
-          if (std::abs(err) < 0.004) {  // ~0.23 deg deadzone against micro-oscillation
+          if (std::abs(err) < yaw_deadzone_rad) {
             yaw_cmd = prev_yaw;
             yaw_vel = 0.0;
           } else {
-            const double alpha = 0.80;         // crisp yaw response to close 3~10 deg lag
-            const double max_yaw_step = 0.045; // <= 2.6 deg per send tick
-            const double step = std::clamp(err * alpha, -max_yaw_step, max_yaw_step);
+            const double step = std::clamp(err * yaw_alpha, -yaw_max_step_rad, yaw_max_step_rad);
             yaw_cmd = tools::limit_rad(prev_yaw + step);
-            yaw_vel = std::clamp(0.55 * sent_yaw_vel + 0.45 * (step / dt_safe), -4.0, 4.0);
+            yaw_vel = std::clamp(
+              (1.0 - yaw_vel_lpf) * sent_yaw_vel + yaw_vel_lpf * (step / dt_safe), -yaw_max_vel,
+              yaw_max_vel);
           }
         }
         sent_yaw = yaw_cmd;
@@ -564,15 +582,16 @@ int main(int argc, char * argv[])
         if (have_sent_pitch) {
           const double dt_safe = std::max(send_dt, 0.005);
           const double err = box_pitch - sent_pitch;
-          if (std::abs(err) < 0.006) {  // ~0.34 deg deadzone against micro-jitter
+          if (std::abs(err) < pitch_deadzone_rad) {
             pitch_cmd = sent_pitch;
             pitch_vel = 0.0;
           } else {
-            const double alpha = 0.18;  // stronger low-pass damping against pitch hunting
-            const double max_step = 0.010;  // <= 0.57 deg per send tick
-            const double step = std::clamp(err * alpha, -max_step, max_step);
+            const double step =
+              std::clamp(err * pitch_alpha, -pitch_max_step_rad, pitch_max_step_rad);
             pitch_cmd = sent_pitch + step;
-            pitch_vel = std::clamp(0.7 * sent_pitch_vel + 0.3 * (step / dt_safe), -1.5, 1.5);
+            pitch_vel = std::clamp(
+              (1.0 - pitch_vel_lpf) * sent_pitch_vel + pitch_vel_lpf * (step / dt_safe),
+              -pitch_max_vel, pitch_max_vel);
           }
         }
         sent_pitch = pitch_cmd;
@@ -589,7 +608,6 @@ int main(int argc, char * argv[])
         next.tx_mode = cmd.mode;
         next.cmd_yaw = static_cast<float>(yaw_cmd);
         next.cmd_pitch = static_cast<float>(pitch_cmd);
-        next.yaw_err = ctrl_in.yaw_err;
         next.ctrl_name = decision.name;
         next.cmd_pitch_vel = static_cast<float>(pitch_vel);
         next.cmd_pitch_acc = static_cast<float>(pitch_acc);
