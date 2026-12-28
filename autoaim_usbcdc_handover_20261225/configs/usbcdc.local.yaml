@@ -111,14 +111,14 @@ lightbar_max_rect_err: 30
 use_lightbar_cls: true
 
 #####-----跟踪控制防抖参数（免重编调参，默认值等于 r6 实测基线）-----#####
-yaw_alpha: 0.80           # Yaw 单拍比例增益 [0.05, 1.0]
+yaw_alpha: 0.45           # Yaw 单拍比例增益 [0.05, 1.0] (r12: 0.80->0.45 降抖动52%)
 yaw_deadzone_rad: 0.004   # Yaw 死区 (~0.23 deg) [0.0, 0.05]
-yaw_max_step_rad: 0.045   # Yaw 单拍最大步长 (~2.6 deg/tick) [0.005, 0.25]
+yaw_max_step_rad: 0.020   # Yaw 单拍最大步长 (~1.15 deg/tick) [0.005, 0.25] (r12: 0.045->0.020 防锯齿猛甩)
 yaw_vel_lpf: 0.45         # Yaw 速度低通系数 [0.05, 1.0]
 yaw_max_vel_rad_s: 4.0    # Yaw 速度限幅 (rad/s) [0.5, 12.0]
 
-pitch_alpha: 0.18         # Pitch 单拍比例增益 [0.05, 1.0]
+pitch_alpha: 0.45         # Pitch 单拍比例增益 [0.05, 1.0] (r12: 0.18->0.45 软件延迟40->10ms)
 pitch_deadzone_rad: 0.006 # Pitch 死区 (~0.34 deg) [0.0, 0.05]
-pitch_max_step_rad: 0.010 # Pitch 单拍最大步长 (~0.57 deg/tick) [0.002, 0.15]
-pitch_vel_lpf: 0.30       # Pitch 速度低通系数 [0.05, 1.0]
+pitch_max_step_rad: 0.025 # Pitch 单拍最大步长 (~1.43 deg/tick) [0.002, 0.15] (r12: 0.010->0.025)
+pitch_vel_lpf: 0.50       # Pitch 速度低通系数 [0.05, 1.0] (r12: 0.30->0.50)
 pitch_max_vel_rad_s: 1.5  # Pitch 速度限幅 (rad/s) [0.2, 8.0]
