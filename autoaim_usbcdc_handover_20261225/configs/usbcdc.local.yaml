@@ -111,9 +111,9 @@ lightbar_max_rect_err: 22   # r13: 30->22 (两轮实测px_err均值8.38->7.20, a
 use_lightbar_cls: true
 
 #####-----跟踪控制防抖参数（免重编调参，默认值等于 r6 实测基线）-----#####
-yaw_alpha: 0.60           # Yaw 单拍比例增益 [0.05, 1.0] (r14: 兼顾1.5-2.2rad/s跟靶与防抖折中)
+yaw_alpha: 0.72           # 低速档 Yaw 单拍比例增益 [0.05, 1.0] (r16: 低速积极追板，小yaw主动动)
 yaw_deadzone_rad: 0.004   # Yaw 死区 (~0.23 deg) [0.0, 0.05]
-yaw_max_step_rad: 0.028   # Yaw 单拍最大步长 (~1.60 deg/tick) [0.005, 0.25] (r14: 0.020->0.028)
+yaw_max_step_rad: 0.036   # 低速档 Yaw 单拍最大步长 (~2.06 deg/tick) [0.005, 0.25] (r16)
 yaw_vel_lpf: 0.45         # Yaw 速度低通系数 [0.05, 1.0]
 yaw_max_vel_rad_s: 4.0    # Yaw 速度限幅 (rad/s) [0.5, 12.0]
 
@@ -122,3 +122,10 @@ pitch_deadzone_rad: 0.006 # Pitch 死区 (~0.34 deg) [0.0, 0.05]
 pitch_max_step_rad: 0.025 # Pitch 单拍最大步长 (~1.43 deg/tick) [0.002, 0.15] (r12: 0.010->0.025)
 pitch_vel_lpf: 0.50       # Pitch 速度低通系数 [0.05, 1.0] (r12: 0.30->0.50)
 pitch_max_vel_rad_s: 1.5  # Pitch 速度限幅 (rad/s) [0.2, 8.0]
+
+#####-----变速策略（r16：低速追板 / 高速稳锁预测中心落点，免重编调参）-----#####
+spin_low_w: 2.2                 # |w| <= 2.2 rad/s: FOLLOW_LOW 积极追板
+spin_high_w: 4.2                # |w| >= 4.2 rad/s: CENTER_HIGH 稳锁预测中心落点
+yaw_alpha_high: 0.35            # 高速档 Yaw 比例增益（稳锁不锯齿抖）
+yaw_max_step_high: 0.015        # 高速档 Yaw 单拍最大步长 (~0.86 deg/tick)
+high_speed_center_weight: 0.85  # 高速档向预测中心落点收敛权重 [0.0, 1.0]

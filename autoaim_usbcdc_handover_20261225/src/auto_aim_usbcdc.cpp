@@ -51,7 +51,7 @@ const std::string keys =
 
 using namespace std::chrono_literals;
 
-constexpr const char * kBuildId = "usbcdc-main-r15";
+constexpr const char * kBuildId = "usbcdc-main-r16";
 
 struct PlanSnapshot
 {
@@ -337,6 +337,15 @@ int main(int argc, char * argv[])
     std::clamp(yaml["pitch_max_step_rad"].as<double>(0.010), 0.002, 0.15);
   const double pitch_vel_lpf = std::clamp(yaml["pitch_vel_lpf"].as<double>(0.30), 0.05, 1.0);
   const double pitch_max_vel = std::clamp(yaml["pitch_max_vel_rad_s"].as<double>(1.5), 0.2, 8.0);
+  // Variable-speed anti-gyro strategy: low |w| chases plate actively; high |w| locks predicted center
+  const double spin_low_w = std::clamp(yaml["spin_low_w"].as<double>(2.2), 0.5, 8.0);
+  const double spin_high_w =
+    std::max(spin_low_w + 0.5, std::clamp(yaml["spin_high_w"].as<double>(4.2), 1.0, 12.0));
+  const double yaw_alpha_high = std::clamp(yaml["yaw_alpha_high"].as<double>(0.35), 0.05, 1.0);
+  const double yaw_max_step_high =
+    std::clamp(yaml["yaw_max_step_high"].as<double>(0.015), 0.003, 0.15);
+  const double high_speed_center_weight =
+    std::clamp(yaml["high_speed_center_weight"].as<double>(0.85), 0.0, 1.0);
 
   tools::Exiter exiter;
   tools::Plotter plotter;
@@ -426,9 +435,11 @@ int main(int argc, char * argv[])
     lb_min_len, lb_max_ar, lb_max_sr, lb_max_ad, lb_max_re);
   tools::logger()->info(
     "[USB-CDC] ctrl yaw(a={:.2f} dz={:.4f} step={:.4f} lpf={:.2f} vmax={:.1f}) "
-    "pitch(a={:.2f} dz={:.4f} step={:.4f} lpf={:.2f} vmax={:.1f})",
+    "pitch(a={:.2f} dz={:.4f} step={:.4f} lpf={:.2f} vmax={:.1f}) "
+    "spin(w={:.1f}..{:.1f} a_hi={:.2f} step_hi={:.4f} cw={:.2f})",
     yaw_alpha, yaw_deadzone_rad, yaw_max_step_rad, yaw_vel_lpf, yaw_max_vel, pitch_alpha,
-    pitch_deadzone_rad, pitch_max_step_rad, pitch_vel_lpf, pitch_max_vel);
+    pitch_deadzone_rad, pitch_max_step_rad, pitch_vel_lpf, pitch_max_vel, spin_low_w, spin_high_w,
+    yaw_alpha_high, yaw_max_step_high, high_speed_center_weight);
 
   auto plan_thread = std::thread([&]() {
     double sent_pitch = 0.0;
@@ -549,8 +560,43 @@ int main(int argc, char * argv[])
           }
         }
 
-        // Use predicted plan.target_yaw for lead (fixes tracking lag); zero mismatched MPC yaw_acc to stop big-yaw shake
-        const double yaw_target = plan.target_yaw;
+        // Variable-speed anti-gyro strategy:
+        // Low |w| -> actively chase predicted plate (small yaw moves crisply).
+        // High |w| -> smoothly blend onto predicted center impact point so bullets hit flat without sawtooth lag.
+        double spin_blend = 0.0;
+        double yaw_target = plan.target_yaw;
+        double pitch_target = box_pitch;
+        const char * regime_name = decision.name;
+        if (decision.move_yaw && item.target.has_value()) {
+          const double abs_w = std::abs(ctrl_in.yaw_rate);
+          spin_blend = std::clamp((abs_w - spin_low_w) / (spin_high_w - spin_low_w), 0.0, 1.0);
+          if (spin_blend > 0.0) {
+            const auto ekf_x = item.target->ekf_x();
+            double bspd = gs.bullet_speed;
+            if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
+            const double cx0 = ekf_x[0];
+            const double cy0 = ekf_x[2];
+            const double horiz_c = std::hypot(cx0, cy0);
+            double t_fly = (horiz_c > 0.1) ? (horiz_c / bspd) : 0.0;
+            tools::Trajectory c_traj(bspd, horiz_c, ekf_x[4]);
+            if (!c_traj.unsolvable) t_fly = c_traj.fly_time;
+            const double t_lead = t_fly + delay;
+            const double pred_cx = cx0 + ekf_x[1] * t_lead;
+            const double pred_cy = cy0 + ekf_x[3] * t_lead;
+            const double center_yaw = tools::limit_rad(std::atan2(pred_cy, pred_cx) + yaw_offset);
+            const double cw = spin_blend * high_speed_center_weight;
+            yaw_target =
+              tools::limit_rad(plan.target_yaw + cw * tools::limit_rad(center_yaw - plan.target_yaw));
+            pitch_target = box_pitch + spin_blend * (plan.target_pitch - box_pitch);
+          }
+          if (spin_blend < 0.15) regime_name = "FOLLOW_LOW";
+          else if (spin_blend > 0.85) regime_name = "CENTER_HIGH";
+          else regime_name = "SPIN_BLEND";
+        }
+        const double eff_yaw_alpha = yaw_alpha + spin_blend * (yaw_alpha_high - yaw_alpha);
+        const double eff_yaw_step =
+          yaw_max_step_rad + spin_blend * (yaw_max_step_high - yaw_max_step_rad);
+
         double yaw_cmd = yaw_target;
         double yaw_vel = 0.0;
         double yaw_acc = 0.0;
@@ -562,7 +608,7 @@ int main(int argc, char * argv[])
             yaw_cmd = prev_yaw;
             yaw_vel = 0.0;
           } else {
-            const double step = std::clamp(err * yaw_alpha, -yaw_max_step_rad, yaw_max_step_rad);
+            const double step = std::clamp(err * eff_yaw_alpha, -eff_yaw_step, eff_yaw_step);
             yaw_cmd = tools::limit_rad(prev_yaw + step);
             yaw_vel = std::clamp(
               (1.0 - yaw_vel_lpf) * sent_yaw_vel + yaw_vel_lpf * (step / dt_safe), -yaw_max_vel,
@@ -576,12 +622,12 @@ int main(int argc, char * argv[])
         cmd.yaw = static_cast<float>(yaw_cmd);
         cmd.yaw_vel = static_cast<float>(yaw_vel);
         cmd.yaw_acc = static_cast<float>(yaw_acc);
-        double pitch_cmd = box_pitch;
+        double pitch_cmd = pitch_target;
         double pitch_vel = 0.0;
         double pitch_acc = 0.0;  // Disable noisy 2nd-order diff feedforward to stop pitch overshoot & big-yaw shake
         if (have_sent_pitch) {
           const double dt_safe = std::max(send_dt, 0.005);
-          const double err = box_pitch - sent_pitch;
+          const double err = pitch_target - sent_pitch;
           if (std::abs(err) < pitch_deadzone_rad) {
             pitch_cmd = sent_pitch;
             pitch_vel = 0.0;
@@ -608,7 +654,7 @@ int main(int argc, char * argv[])
         next.tx_mode = cmd.mode;
         next.cmd_yaw = static_cast<float>(yaw_cmd);
         next.cmd_pitch = static_cast<float>(pitch_cmd);
-        next.ctrl_name = decision.name;
+        next.ctrl_name = regime_name;
         next.cmd_pitch_vel = static_cast<float>(pitch_vel);
         next.cmd_pitch_acc = static_cast<float>(pitch_acc);
         next.ref_yaw = static_cast<float>(box_yaw);
