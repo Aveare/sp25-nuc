@@ -175,7 +175,7 @@ inline std::list<auto_aim::Armor> detect_lightbar_pairs(
       stats.span++;
       return;
     }
-    if (std::abs(left.center.y - right.center.y) > 0.90 * avg_len) {
+    if (std::abs(left.center.y - right.center.y) > 0.55 * avg_len) {
       stats.ydiff++;
       return;
     }
@@ -195,7 +195,7 @@ inline std::list<auto_aim::Armor> detect_lightbar_pairs(
     double score = 0;
     if (!try_make_armor(left, right, max_ar, max_sr, max_angle_diff, max_re, stats, armor, score))
       return;
-    score += std::abs(left.center.y - right.center.y) * 0.05;
+    score += (std::abs(left.center.y - right.center.y) / avg_len) * 3.0;
     cands.push_back({i, j, score, armor});
   };
 

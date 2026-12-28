@@ -111,9 +111,9 @@ lightbar_max_rect_err: 22   # r13: 30->22 (两轮实测px_err均值8.38->7.20, a
 use_lightbar_cls: true
 
 #####-----跟踪控制防抖参数（免重编调参，默认值等于 r6 实测基线）-----#####
-yaw_alpha: 0.45           # Yaw 单拍比例增益 [0.05, 1.0] (r12: 0.80->0.45 降抖动52%)
+yaw_alpha: 0.60           # Yaw 单拍比例增益 [0.05, 1.0] (r14: 兼顾1.5-2.2rad/s跟靶与防抖折中)
 yaw_deadzone_rad: 0.004   # Yaw 死区 (~0.23 deg) [0.0, 0.05]
-yaw_max_step_rad: 0.020   # Yaw 单拍最大步长 (~1.15 deg/tick) [0.005, 0.25] (r12: 0.045->0.020 防锯齿猛甩)
+yaw_max_step_rad: 0.028   # Yaw 单拍最大步长 (~1.60 deg/tick) [0.005, 0.25] (r14: 0.020->0.028)
 yaw_vel_lpf: 0.45         # Yaw 速度低通系数 [0.05, 1.0]
 yaw_max_vel_rad_s: 4.0    # Yaw 速度限幅 (rad/s) [0.5, 12.0]
 
