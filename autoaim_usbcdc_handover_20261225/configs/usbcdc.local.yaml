@@ -106,8 +106,8 @@ lightbar_threshold: 220
 lightbar_min_length: 36
 lightbar_max_armor_ratio: 4.0
 lightbar_max_side_ratio: 1.8
-lightbar_max_angle_diff: 20
-lightbar_max_rect_err: 30
+lightbar_max_angle_diff: 16 # r13: 20->16 (保持thr=220) 拦掉高低板错位拼出的歪框
+lightbar_max_rect_err: 22   # r13: 30->22 (两轮实测px_err均值8.38->7.20, abs_dx -22%)
 use_lightbar_cls: true
 
 #####-----跟踪控制防抖参数（免重编调参，默认值等于 r6 实测基线）-----#####
