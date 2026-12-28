@@ -59,8 +59,8 @@ std::list<Target> Tracker::track(
   //            solver_.oupost_reprojection_error(a, -15 * CV_PI / 180.0);
   // });
 
-  // Match the full-sensor 1440x1080 Hikrobot stream (consistent with line 141)
-  static cv::Point2f img_center(1440.0f / 2, 1080.0f / 2);
+  // Match the active 1280x720 centered-crop Hikrobot stream (OffsetX=80, OffsetY=180)
+  static cv::Point2f img_center(1280.0f / 2, 720.0f / 2);
   armors.sort([](const Armor & a, const Armor & b) {
     auto distance_1 = cv::norm(a.center - img_center);
     auto distance_2 = cv::norm(b.center - img_center);
@@ -131,7 +131,7 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
 
   // 优先选择靠近图像中心的装甲板
   armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
+    cv::Point2f img_center(1280 / 2, 720 / 2);  // Match active 1280x720 crop
     auto distance_1 = cv::norm(a.center - img_center);
     auto distance_2 = cv::norm(b.center - img_center);
     return distance_1 < distance_2;
