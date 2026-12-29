@@ -40,10 +40,10 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
 #####-----aimer参数-----#####
-yaw_offset: -0.8 # degree (from sentry.yaml)
-pitch_offset: -1 # degree (from sentry.yaml)
-comming_angle: 55 # degree
-leaving_angle: 30 # degree (r15: 20->30 避免高速切板过早, 实测max 88.8->13.8px)
+yaw_offset: -1.07 # degree (shifted right -0.57 from -0.50 for ~3cm left at 3.0m)
+pitch_offset: 0.30 # degree (lifted +0.40 from -0.10 for multi-shot mean)
+comming_angle: 75 # degree (prefer incoming plate)
+leaving_angle: 12 # degree (drop leaving plate early)
 decision_speed: 7 # rad/s
 high_speed_delay_time: 0.0 # s
 low_speed_delay_time: 0.0 # s planner use this value
@@ -103,7 +103,7 @@ enable_auto_delay: true
 auto_delay_margin: 0.015
 
 lightbar_threshold: 220
-lightbar_min_length: 36
+lightbar_min_length: 16
 lightbar_max_armor_ratio: 4.0
 lightbar_max_side_ratio: 1.8
 lightbar_max_angle_diff: 16 # r13: 20->16 (保持thr=220) 拦掉高低板错位拼出的歪框
@@ -126,6 +126,6 @@ pitch_max_vel_rad_s: 1.5  # Pitch 速度限幅 (rad/s) [0.2, 8.0]
 #####-----变速策略（r16：低速追板 / 高速稳锁预测中心落点，免重编调参）-----#####
 spin_low_w: 2.2                 # |w| <= 2.2 rad/s: FOLLOW_LOW 积极追板
 spin_high_w: 4.2                # |w| >= 4.2 rad/s: CENTER_HIGH 稳锁预测中心落点
-yaw_alpha_high: 0.35            # 高速档 Yaw 比例增益（稳锁不锯齿抖）
-yaw_max_step_high: 0.015        # 高速档 Yaw 单拍最大步长 (~0.86 deg/tick)
-high_speed_center_weight: 0.85  # 高速档向预测中心落点收敛权重 [0.0, 1.0]
+yaw_alpha_high: 0.15            # 高速锁中心低通平滑，滤掉 EKF 中心微抖
+yaw_max_step_high: 0.008        # 高速锁中心单拍最大步长 (~0.46 deg/tick)
+high_speed_center_weight: 1.0  # 高速小陀螺 100% 锁定中心落点与高度

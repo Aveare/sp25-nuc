@@ -3,8 +3,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <sstream>
 #include <condition_variable>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <Eigen/Dense>
@@ -51,7 +56,7 @@ const std::string keys =
 
 using namespace std::chrono_literals;
 
-constexpr const char * kBuildId = "usbcdc-main-r16";
+constexpr const char * kBuildId = "usbcdc-main-r23";
 
 struct PlanSnapshot
 {
@@ -67,6 +72,7 @@ struct PlanSnapshot
   double send_dt = 0.01;
   double yaw_err = 0;
   const char * ctrl_name = "IDLE";
+  bool fire_window = false;
   std::vector<Eigen::Vector4d> pred_xyza;
 };
 
@@ -150,11 +156,435 @@ struct ViewSnapshot
   bool runtime_ok = true;
   double yaw_err = 0;
   const char * ctrl_name = "IDLE";
+  bool fire_window = false;
 };
 
-static void draw_debug_view(
-  const ViewSnapshot & snap, auto_aim::Solver & solver, const std::string & mode_str)
+struct UiLogEntry
 {
+  std::string ts;
+  std::string tag;
+  std::string text;
+  cv::Scalar color;
+};
+
+class UiLogRing
+{
+public:
+  static constexpr std::size_t kMaxEntries = 500;
+
+  void push(const std::string & tag, const std::string & msg, const cv::Scalar & color)
+  {
+    auto now = std::chrono::system_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef __linux__
+    localtime_r(&tt, &tm_buf);
+#else
+    localtime_s(&tm_buf, &tt);
+#endif
+    char tbuf[32];
+    std::snprintf(
+      tbuf, sizeof(tbuf), "%02d:%02d:%02d.%03d", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
+      static_cast<int>(ms.count()));
+
+    std::lock_guard<std::mutex> lock(mu_);
+    entries_.push_back(UiLogEntry{tbuf, tag, fmt::format("[{}] [{}] {}", tbuf, tag, msg), color});
+    if (entries_.size() > kMaxEntries) entries_.pop_front();
+  }
+
+  std::vector<UiLogEntry> snapshot() const
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {entries_.begin(), entries_.end()};
+  }
+
+private:
+  mutable std::mutex mu_;
+  std::deque<UiLogEntry> entries_;
+};
+
+static UiLogRing g_ui_log;
+
+static std::string to_lower_ascii(std::string s)
+{
+  for (auto & ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+static bool match_log_filter(const std::string & line, const std::string & filter)
+{
+  if (filter.empty()) return true;
+  const std::string low_line = to_lower_ascii(line);
+  const std::string low_f = to_lower_ascii(filter);
+
+  // Split by '|' for OR groups; within each group, whitespace-separated tokens are ANDed.
+  std::size_t start = 0;
+  while (start <= low_f.size()) {
+    std::size_t bar = low_f.find('|', start);
+    std::string group =
+      (bar == std::string::npos) ? low_f.substr(start) : low_f.substr(start, bar - start);
+    std::istringstream iss(group);
+    std::string tok;
+    bool has_tok = false;
+    bool all_ok = true;
+    while (iss >> tok) {
+      has_tok = true;
+      if (low_line.find(tok) == std::string::npos) {
+        all_ok = false;
+        break;
+      }
+    }
+    if (has_tok && all_ok) return true;
+    if (bar == std::string::npos) break;
+    start = bar + 1;
+  }
+  return false;
+}
+
+struct DashboardState
+{
+  static constexpr int kMainH = 460;
+  static constexpr int kLogH = 192;
+  static constexpr int kTotalH = kMainH + kLogH;
+  static constexpr int kVidW = 640;
+  static constexpr int kInfoW = 230;
+  static constexpr int kPlotColW = 196;
+  static constexpr int kPlotW = kPlotColW * 3;
+  static constexpr int kTotalW = kVidW + kInfoW + kPlotW;
+  static constexpr std::size_t kHistMax = 600;
+
+  std::deque<double> det_hist;
+  std::deque<double> fps_hist;
+  std::deque<double> arm_hist;
+  std::deque<double> pxerr_hist;
+  std::deque<double> yawerr_hist;
+  std::deque<double> ekfw_hist;
+  std::deque<double> rx_yaw_hist;
+  std::deque<double> tx_yaw_hist;
+  std::deque<double> rx_pitch_hist;
+  std::deque<double> tx_pitch_hist;
+  std::deque<double> rx_roll_hist;
+
+  int plot_group = 0;       // 0: GIMBAL(YAW/PITCH TX+RX & ROLL), 1: PERF, 2: AIM
+  int plot_offset = 0;      // 0 = LIVE, >0 = samples back in history
+  int plot_window = 90;     // visible samples (30..300)
+  bool paused = false;
+
+  bool dragging_plot = false;
+  int drag_start_x = 0;
+  int drag_start_offset = 0;
+
+  std::string log_filter;
+  bool editing_filter = false;
+  int preset_idx = 0;
+  int log_scroll = 0;       // 0 = bottom (latest), >0 = lines up
+
+  struct ChipBtn
+  {
+    cv::Rect rect;
+    std::string label;
+    std::string filter;
+  };
+  std::vector<ChipBtn> chips;
+  cv::Rect grp_btn_rect{kVidW + kInfoW + 6, 4, kPlotW - 12, 20};
+
+  void clamp_plot()
+  {
+    plot_window = std::clamp(plot_window, 30, 300);
+    int max_off = std::max(0, static_cast<int>(det_hist.size()) - plot_window);
+    plot_offset = std::clamp(plot_offset, 0, max_off);
+  }
+};
+
+static void on_dashboard_mouse(int event, int x, int y, int flags, void * userdata)
+{
+  auto * st = reinterpret_cast<DashboardState *>(userdata);
+  if (!st) return;
+
+  const int plot_x0 = DashboardState::kVidW + DashboardState::kInfoW;
+  const bool in_plot = (x >= plot_x0 && x < DashboardState::kTotalW && y >= 0 && y < DashboardState::kMainH);
+  const bool in_log = (y >= DashboardState::kMainH && y < DashboardState::kTotalH);
+
+  if (event == cv::EVENT_LBUTTONDOWN) {
+    if (st->grp_btn_rect.contains(cv::Point(x, y))) {
+      if (st->plot_offset > 0 || st->paused) {
+        st->plot_offset = 0;
+        st->paused = false;
+      } else {
+        st->paused = true;
+      }
+      return;
+    }
+    if (in_log) {
+      for (const auto & chip : st->chips) {
+        if (chip.rect.contains(cv::Point(x, y))) {
+          st->log_filter = chip.filter;
+          st->editing_filter = false;
+          st->log_scroll = 0;
+          return;
+        }
+      }
+    }
+    if (in_plot) {
+      st->dragging_plot = true;
+      st->drag_start_x = x;
+      st->drag_start_offset = st->plot_offset;
+    }
+  } else if (event == cv::EVENT_MOUSEMOVE) {
+    if (st->dragging_plot) {
+      const int dx = x - st->drag_start_x;
+      const double samples_per_px =
+        static_cast<double>(st->plot_window) / std::max(1, DashboardState::kPlotColW - 20);
+      st->plot_offset = st->drag_start_offset + static_cast<int>(std::round(dx * samples_per_px));
+      st->clamp_plot();
+    }
+  } else if (event == cv::EVENT_LBUTTONUP) {
+    st->dragging_plot = false;
+  } else if (event == cv::EVENT_MOUSEWHEEL) {
+    const int delta = cv::getMouseWheelDelta(flags);
+    if (in_plot) {
+      st->plot_window += (delta > 0 ? -15 : 15);
+      st->clamp_plot();
+    } else if (in_log) {
+      st->log_scroll = std::max(0, st->log_scroll + (delta > 0 ? 2 : -2));
+    }
+  }
+}
+
+static void draw_sparkline(
+  cv::Mat & panel, const cv::Rect & box, const std::deque<double> & hist, int offset, int win_len,
+  double min_span, bool force_zero_base, const cv::Scalar & color, const std::string & title,
+  const std::string & unit)
+{
+  cv::rectangle(panel, box, cv::Scalar(22, 24, 28), cv::FILLED);
+  cv::rectangle(panel, box, cv::Scalar(55, 60, 70), 1);
+
+  const int total = static_cast<int>(hist.size());
+  const int end_idx = std::max(0, total - offset);
+  const int start_idx = std::max(0, end_idx - win_len);
+  const int count = end_idx - start_idx;
+
+  const double cur_val = (end_idx > 0 && end_idx <= total) ? hist[end_idx - 1] : 0.0;
+  std::string val_str = fmt::format("{:.1f}{}", cur_val, unit);
+
+  cv::putText(
+    panel, title, cv::Point(box.x + 6, box.y + 14), cv::FONT_HERSHEY_SIMPLEX, 0.36,
+    cv::Scalar(165, 175, 190), 1, cv::LINE_AA);
+  int bl = 0;
+  cv::Size vsz = cv::getTextSize(val_str, cv::FONT_HERSHEY_SIMPLEX, 0.38, 1, &bl);
+  cv::putText(
+    panel, val_str, cv::Point(box.x + box.width - vsz.width - 5, box.y + 14),
+    cv::FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv::LINE_AA);
+
+  const int gx = box.x + 6;
+  const int gy = box.y + 22;
+  const int gw = box.width - 12;
+  const int gh = box.height - 34;
+  if (gw <= 4 || gh <= 4 || count < 2) return;
+
+  double vmin = hist[start_idx];
+  double vmax = hist[start_idx];
+  double vsum = 0.0;
+  for (int i = start_idx; i < end_idx; ++i) {
+    vmin = std::min(vmin, hist[i]);
+    vmax = std::max(vmax, hist[i]);
+    vsum += hist[i];
+  }
+  const double vmean = vsum / count;
+
+  double ylo = force_zero_base ? std::min(0.0, vmin) : vmin;
+  double yhi = vmax;
+  double span = yhi - ylo;
+  if (span < min_span) {
+    const double mid = 0.5 * (ylo + yhi);
+    ylo = force_zero_base ? std::min(0.0, vmin) : (mid - 0.5 * min_span);
+    yhi = ylo + min_span;
+  } else {
+    const double pad = span * 0.15;
+    ylo = force_zero_base ? std::min(0.0, ylo) : (ylo - pad);
+    yhi += pad;
+  }
+  const double yrange = std::max(yhi - ylo, 1e-6);
+
+  // Horizontal grid lines
+  for (int k = 1; k <= 2; ++k) {
+    int yy = gy + gh * k / 3;
+    cv::line(panel, cv::Point(gx, yy), cv::Point(gx + gw, yy), cv::Scalar(38, 42, 50), 1);
+  }
+  // Mean dashed reference line
+  {
+    double mv = std::clamp((vmean - ylo) / yrange, 0.0, 1.0);
+    int my = gy + gh - static_cast<int>(mv * gh);
+    for (int xx = gx; xx < gx + gw; xx += 6) {
+      cv::line(panel, cv::Point(xx, my), cv::Point(std::min(xx + 3, gx + gw), my), cv::Scalar(70, 78, 92), 1);
+    }
+  }
+
+  // Curve + dots
+  const bool draw_dots = (count <= 95);
+  for (int i = 1; i < count; ++i) {
+    double v0 = std::clamp((hist[start_idx + i - 1] - ylo) / yrange, 0.0, 1.0);
+    double v1 = std::clamp((hist[start_idx + i] - ylo) / yrange, 0.0, 1.0);
+    int x0 = gx + static_cast<int>((i - 1) * gw / std::max(1, count - 1));
+    int x1 = gx + static_cast<int>(i * gw / std::max(1, count - 1));
+    int y0 = gy + gh - static_cast<int>(v0 * gh);
+    int y1 = gy + gh - static_cast<int>(v1 * gh);
+    cv::line(panel, cv::Point(x0, y0), cv::Point(x1, y1), color, 1, cv::LINE_AA);
+    if (draw_dots && (i % 2 == 0 || i == count - 1)) {
+      cv::circle(panel, cv::Point(x1, y1), 2, color, cv::FILLED);
+    }
+  }
+
+  // Min / Max / Mean footer
+  cv::putText(
+    panel, fmt::format("max:{:.1f} min:{:.1f} avg:{:.1f}", vmax, vmin, vmean),
+    cv::Point(box.x + 5, box.y + box.height - 3), cv::FONT_HERSHEY_SIMPLEX, 0.30,
+    cv::Scalar(125, 135, 150), 1, cv::LINE_AA);
+}
+
+static void draw_dual_sparkline(
+  cv::Mat & panel, const cv::Rect & box, const std::deque<double> & hist_a,
+  const std::deque<double> & hist_b, int offset, int win_len, double min_span,
+  const cv::Scalar & color_a, const cv::Scalar & color_b, const std::string & title,
+  const std::string & tag_a, const std::string & tag_b, const std::string & unit)
+{
+  cv::rectangle(panel, box, cv::Scalar(22, 24, 28), cv::FILLED);
+  cv::rectangle(panel, box, cv::Scalar(55, 60, 70), 1);
+
+  const int total = static_cast<int>(std::min(hist_a.size(), hist_b.size()));
+  const int end_idx = std::max(0, total - offset);
+  const int start_idx = std::max(0, end_idx - win_len);
+  const int count = end_idx - start_idx;
+
+  const double cur_a = (end_idx > 0 && end_idx <= total) ? hist_a[end_idx - 1] : 0.0;
+  const double cur_b = (end_idx > 0 && end_idx <= total) ? hist_b[end_idx - 1] : 0.0;
+
+  cv::putText(
+    panel, title, cv::Point(box.x + 5, box.y + 13), cv::FONT_HERSHEY_SIMPLEX, 0.34,
+    cv::Scalar(165, 175, 190), 1, cv::LINE_AA);
+  std::string va = fmt::format("{}:{:+.1f}", tag_a, cur_a);
+  std::string vb = fmt::format("{}:{:+.1f}{}", tag_b, cur_b, unit);
+  cv::putText(
+    panel, va, cv::Point(box.x + 52, box.y + 13), cv::FONT_HERSHEY_SIMPLEX, 0.32, color_a, 1,
+    cv::LINE_AA);
+  cv::putText(
+    panel, vb, cv::Point(box.x + 114, box.y + 13), cv::FONT_HERSHEY_SIMPLEX, 0.32, color_b, 1,
+    cv::LINE_AA);
+
+  const int gx = box.x + 6;
+  const int gy = box.y + 21;
+  const int gw = box.width - 12;
+  const int gh = box.height - 33;
+  if (gw <= 4 || gh <= 4 || count < 2) return;
+
+  double vmin = std::min(hist_a[start_idx], hist_b[start_idx]);
+  double vmax = std::max(hist_a[start_idx], hist_b[start_idx]);
+  for (int i = start_idx; i < end_idx; ++i) {
+    vmin = std::min({vmin, hist_a[i], hist_b[i]});
+    vmax = std::max({vmax, hist_a[i], hist_b[i]});
+  }
+
+  double ylo = vmin;
+  double yhi = vmax;
+  double span = yhi - ylo;
+  if (span < min_span) {
+    const double mid = 0.5 * (ylo + yhi);
+    ylo = mid - 0.5 * min_span;
+    yhi = mid + 0.5 * min_span;
+  } else {
+    const double pad = span * 0.15;
+    ylo -= pad;
+    yhi += pad;
+  }
+  const double yrange = std::max(yhi - ylo, 1e-6);
+
+  for (int k = 1; k <= 2; ++k) {
+    int yy = gy + gh * k / 3;
+    cv::line(panel, cv::Point(gx, yy), cv::Point(gx + gw, yy), cv::Scalar(38, 42, 50), 1);
+  }
+  // Zero line if 0 is within range
+  if (ylo < 0.0 && yhi > 0.0) {
+    double zv = (0.0 - ylo) / yrange;
+    int zy = gy + gh - static_cast<int>(zv * gh);
+    for (int xx = gx; xx < gx + gw; xx += 6) {
+      cv::line(panel, cv::Point(xx, zy), cv::Point(std::min(xx + 3, gx + gw), zy), cv::Scalar(68, 74, 86), 1);
+    }
+  }
+
+  auto plot_series = [&](const std::deque<double> & h, const cv::Scalar & c, int thick, bool dots) {
+    for (int i = 1; i < count; ++i) {
+      double v0 = std::clamp((h[start_idx + i - 1] - ylo) / yrange, 0.0, 1.0);
+      double v1 = std::clamp((h[start_idx + i] - ylo) / yrange, 0.0, 1.0);
+      int x0 = gx + static_cast<int>((i - 1) * gw / std::max(1, count - 1));
+      int x1 = gx + static_cast<int>(i * gw / std::max(1, count - 1));
+      int y0 = gy + gh - static_cast<int>(v0 * gh);
+      int y1 = gy + gh - static_cast<int>(v1 * gh);
+      cv::line(panel, cv::Point(x0, y0), cv::Point(x1, y1), c, thick, cv::LINE_AA);
+      if (dots && count <= 95 && (i % 3 == 0 || i == count - 1)) {
+        cv::circle(panel, cv::Point(x1, y1), 2, c, cv::FILLED);
+      }
+    }
+  };
+
+  // Draw TX command first, then RX actual gimbal pose on top
+  plot_series(hist_b, color_b, 1, false);
+  plot_series(hist_a, color_a, 2, true);
+
+  cv::putText(
+    panel, fmt::format("hi:{:+.1f} lo:{:+.1f} d:{:+.1f}", vmax, vmin, cur_b - cur_a),
+    cv::Point(box.x + 5, box.y + box.height - 3), cv::FONT_HERSHEY_SIMPLEX, 0.30,
+    cv::Scalar(125, 135, 150), 1, cv::LINE_AA);
+}
+
+static void draw_debug_view(
+  const ViewSnapshot & snap, auto_aim::Solver & solver, const std::string & mode_str,
+  DashboardState & st)
+{
+  if (!st.paused) {
+    const double px_err = snap.armors.empty() ? 0.0 : std::hypot(snap.px_dx, snap.px_dy);
+    const double yaw_err_deg = snap.yaw_err * 57.2957795;
+    double ekf_w = 0.0;
+    if (!snap.targets.empty()) {
+      ekf_w = snap.targets.front().ekf_x()[7];
+    }
+    constexpr double kRad2Deg = 57.2957795;
+    const double rx_yaw_deg = snap.gs.yaw * kRad2Deg;
+    const double rx_pitch_deg = snap.gs.pitch * kRad2Deg;
+    const double tx_yaw_deg = (snap.tx_mode != SP_CMD_IDLE) ? (snap.cmd_yaw * kRad2Deg) : rx_yaw_deg;
+    const double tx_pitch_deg = (snap.tx_mode != SP_CMD_IDLE) ? (snap.cmd_pitch * kRad2Deg) : rx_pitch_deg;
+    const Eigen::Quaterniond qn = snap.q.normalized();
+    const double sinr_cosp = 2.0 * (qn.w() * qn.x() + qn.y() * qn.z());
+    const double cosr_cosp = 1.0 - 2.0 * (qn.x() * qn.x() + qn.y() * qn.y());
+    const double rx_roll_deg = std::atan2(sinr_cosp, cosr_cosp) * kRad2Deg;
+
+    st.det_hist.push_back(snap.timing.detect_ms);
+    st.fps_hist.push_back(snap.fps);
+    st.arm_hist.push_back(static_cast<double>(snap.armors.size()));
+    st.pxerr_hist.push_back(px_err);
+    st.yawerr_hist.push_back(yaw_err_deg);
+    st.ekfw_hist.push_back(ekf_w);
+    st.rx_yaw_hist.push_back(rx_yaw_deg);
+    st.tx_yaw_hist.push_back(tx_yaw_deg);
+    st.rx_pitch_hist.push_back(rx_pitch_deg);
+    st.tx_pitch_hist.push_back(tx_pitch_deg);
+    st.rx_roll_hist.push_back(rx_roll_deg);
+    if (st.det_hist.size() > DashboardState::kHistMax) {
+      st.det_hist.pop_front();
+      st.fps_hist.pop_front();
+      st.arm_hist.pop_front();
+      st.pxerr_hist.pop_front();
+      st.yawerr_hist.pop_front();
+      st.ekfw_hist.pop_front();
+      st.rx_yaw_hist.pop_front();
+      st.tx_yaw_hist.pop_front();
+      st.rx_pitch_hist.pop_front();
+      st.tx_pitch_hist.pop_front();
+      st.rx_roll_hist.pop_front();
+    }
+    st.clamp_plot();
+  }
+
   cv::Mat show = snap.img.clone();
   for (const auto & lb : snap.lightbars) {
     cv::Scalar c =
@@ -165,42 +595,23 @@ static void draw_debug_view(
   for (const auto & armor : snap.armors) {
     std::vector<cv::Point> pts;
     for (const auto & p : armor.points) pts.emplace_back(cv::Point(cvRound(p.x), cvRound(p.y)));
-    cv::polylines(show, pts, true, cv::Scalar(0, 255, 0), 2);
+    cv::polylines(show, pts, true, cv::Scalar(0, 220, 255), 2);
+    if (pts.size() == 4) {
+      cv::line(show, pts[0], pts[2], cv::Scalar(0, 255, 80), 2);
+      cv::line(show, pts[1], pts[3], cv::Scalar(0, 255, 80), 2);
+    }
     auto label = fmt::format(
-                   "{} {} {:.2f}", auto_aim::COLORS[armor.color],
-                   auto_aim::ARMOR_NAMES[armor.name], armor.confidence);
+      "{} {} {:.0f}%", auto_aim::COLORS[armor.color], auto_aim::ARMOR_NAMES[armor.name],
+      armor.confidence * 100.0);
     tools::draw_text(
-      show, label, cv::Point(cvRound(armor.points[0].x), cvRound(armor.points[0].y) - 10),
-      cv::Scalar(0, 255, 0), 0.6, 2);
+      show, label, cv::Point(cvRound(armor.points[0].x), std::max(24, cvRound(armor.points[0].y) - 10)),
+      cv::Scalar(0, 255, 120), 0.65, 2);
   }
-
-  auto line1 = fmt::format(
-    "FPS: {:.1f} | {} | LB:{} Armors:{} Tgt:{} | {} | fire=LOCKED | {}{}", snap.fps, mode_str,
-    snap.lightbars.size(), snap.armors.size(), snap.targets.size(),
-    snap.use_lightbar_only ? "LB+CLS" : "YOLO", snap.build_id,
-    snap.runtime_ok ? "" : " | RUNTIME_MISMATCH");
-  auto line2 = fmt::format(
-    "RX yaw={:.3f} pitch={:.3f} bspd={:.1f} | TX mode={} yaw={:.3f} pitch={:.3f} | REF yaw={:.3f} pitch={:.3f} | {} yaw_err={:.3f}",
-    snap.gs.yaw, snap.gs.pitch, snap.gs.bullet_speed, snap.tx_mode, snap.cmd_yaw, snap.cmd_pitch,
-    snap.ref_yaw, snap.ref_pitch, snap.ctrl_name, snap.yaw_err);
-  auto line_t = fmt::format(
-    "dt cap:{:.1f} pose:{:.1f} det:{:.1f} trk:{:.1f} ctrl:{:.1f} draw:{:.1f} e2e:{:.1f}ms dly:{:.0f}ms",
-    snap.timing.capture_ms, snap.timing.pose_ms, snap.timing.detect_ms, snap.timing.track_ms,
-    snap.timing.ctrl_ms, snap.timing.draw_ms, snap.timing.e2e_ms, snap.timing.delay_s * 1e3);
-  tools::draw_text(show, line1, cv::Point(10, 30), cv::Scalar(0, 255, 255), 0.62, 2);
-  tools::draw_text(show, line2, cv::Point(10, 58), cv::Scalar(0, 255, 0), 0.58, 2);
-  tools::draw_text(show, line_t, cv::Point(10, 86), cv::Scalar(180, 255, 180), 0.52, 2);
 
   solver.set_R_gimbal2world(snap.q);
   if (!snap.targets.empty()) {
     const auto & tgt = snap.targets.front();
     auto ekf_x = tgt.ekf_x();
-    auto line3 = fmt::format(
-      "EKF r={:.3f}m l={:.3f}m h={:.3f}m z={:.3f}m w={:.2f}rad/s | obs={} plan={} seq={}/{} dx={:.1f} dy={:.1f}",
-      ekf_x[8], ekf_x[9], ekf_x[10], ekf_x[4], ekf_x[7], snap.obs_id, snap.plan_id, snap.seq,
-      snap.plan_seq, snap.px_dx, snap.px_dy);
-    tools::draw_text(show, line3, cv::Point(10, 114), cv::Scalar(255, 255, 0), 0.58, 2);
-
     std::vector<cv::Point3f> center_w{
       {static_cast<float>(ekf_x[0]), static_cast<float>(ekf_x[2]), static_cast<float>(ekf_x[4])}};
     auto center_px = solver.world2pixel(center_w);
@@ -287,9 +698,210 @@ static void draw_debug_view(
     }
   }
 
-  cv::Mat view;
-  cv::resize(show, view, cv::Size(720, 540));
-  cv::imshow("sp25_usbcdc_view", view);
+  cv::Mat canvas(DashboardState::kTotalH, DashboardState::kTotalW, CV_8UC3, cv::Scalar(16, 18, 22));
+
+  // 1. Left video
+  cv::Mat vid_resized;
+  cv::resize(show, vid_resized, cv::Size(DashboardState::kVidW, DashboardState::kMainH));
+  vid_resized.copyTo(canvas(cv::Rect(0, 0, DashboardState::kVidW, DashboardState::kMainH)));
+
+  // 2. Middle info panel
+  cv::Mat info = canvas(cv::Rect(DashboardState::kVidW, 0, DashboardState::kInfoW, DashboardState::kMainH));
+  cv::line(
+    canvas, cv::Point(DashboardState::kVidW, 0), cv::Point(DashboardState::kVidW, DashboardState::kMainH),
+    cv::Scalar(50, 55, 65), 1);
+
+  auto put_kv = [&](int y, const std::string & k, const std::string & v, const cv::Scalar & vc) {
+    cv::putText(info, k, cv::Point(8, y), cv::FONT_HERSHEY_SIMPLEX, 0.38, cv::Scalar(140, 150, 165), 1, cv::LINE_AA);
+    cv::putText(info, v, cv::Point(86, y), cv::FONT_HERSHEY_SIMPLEX, 0.41, vc, 1, cv::LINE_AA);
+  };
+
+  cv::putText(info, "SP25 / USB-CDC", cv::Point(8, 22), cv::FONT_HERSHEY_SIMPLEX, 0.54, cv::Scalar(235, 240, 245), 2, cv::LINE_AA);
+  cv::putText(
+    info, fmt::format("LIVE #{}  {}", snap.seq, snap.use_lightbar_only ? "LB+CLS" : "YOLO"),
+    cv::Point(8, 40), cv::FONT_HERSHEY_SIMPLEX, 0.38, cv::Scalar(80, 230, 140), 1, cv::LINE_AA);
+  cv::line(info, cv::Point(8, 48), cv::Point(DashboardState::kInfoW - 8, 48), cv::Scalar(50, 55, 65), 1);
+
+  put_kv(68,  "CAPTURE", fmt::format("{:.1f} FPS", snap.fps), cv::Scalar(220, 230, 240));
+  put_kv(87,  "DETECT",  fmt::format("{:.1f} ms", snap.timing.detect_ms), cv::Scalar(120, 210, 255));
+  put_kv(106, "E2E/DLY", fmt::format("{:.1f}/{:.0f} ms", snap.timing.e2e_ms, snap.timing.delay_s * 1e3), cv::Scalar(200, 215, 230));
+  put_kv(125, "MODE",    fmt::format("{} {}", mode_str, snap.ctrl_name), cv::Scalar(110, 235, 190));
+
+  cv::line(info, cv::Point(8, 138), cv::Point(DashboardState::kInfoW - 8, 138), cv::Scalar(50, 55, 65), 1);
+  cv::putText(
+    info, fmt::format("PnP / {} armor", snap.armors.size()), cv::Point(8, 158),
+    cv::FONT_HERSHEY_SIMPLEX, 0.48, cv::Scalar(235, 240, 245), 1, cv::LINE_AA);
+  cv::putText(info, "SOLVER / GIMBAL FRAME", cv::Point(8, 174), cv::FONT_HERSHEY_SIMPLEX, 0.35, cv::Scalar(195, 185, 95), 1, cv::LINE_AA);
+
+  if (!snap.armors.empty()) {
+    auto a = snap.armors.front();
+    if (a.xyz_in_gimbal.norm() < 1e-4) solver.solve(a);
+    const double rng = a.xyz_in_gimbal.norm();
+    const double px_err = std::hypot(snap.px_dx, snap.px_dy);
+    put_kv(196, "CLASS",  fmt::format("{} {}", auto_aim::COLORS[a.color], auto_aim::ARMOR_NAMES[a.name]), cv::Scalar(90, 235, 130));
+    put_kv(215, "SCORE",  fmt::format("{:.1f} %", a.confidence * 100.0), cv::Scalar(90, 235, 130));
+    put_kv(236, "X FWD",  fmt::format("{:+.3f} m", a.xyz_in_gimbal[0]), cv::Scalar(230, 235, 240));
+    put_kv(255, "Y LEFT", fmt::format("{:+.3f} m", a.xyz_in_gimbal[1]), cv::Scalar(230, 235, 240));
+    put_kv(274, "Z UP",   fmt::format("{:+.3f} m", a.xyz_in_gimbal[2]), cv::Scalar(230, 235, 240));
+    put_kv(295, "RANGE",  fmt::format("~ {:.3f} m", rng), cv::Scalar(120, 220, 255));
+    put_kv(314, "PX ERR", fmt::format("{:.2f} px", px_err), cv::Scalar(230, 235, 240));
+  } else {
+    put_kv(196, "CLASS",  "none", cv::Scalar(120, 125, 135));
+    put_kv(215, "SCORE",  "--", cv::Scalar(120, 125, 135));
+    put_kv(236, "X FWD",  "--", cv::Scalar(120, 125, 135));
+    put_kv(255, "Y LEFT", "--", cv::Scalar(120, 125, 135));
+    put_kv(274, "Z UP",   "--", cv::Scalar(120, 125, 135));
+    put_kv(295, "RANGE",  "--", cv::Scalar(120, 125, 135));
+    put_kv(314, "PX ERR", "--", cv::Scalar(120, 125, 135));
+  }
+
+  cv::line(info, cv::Point(8, 328), cv::Point(DashboardState::kInfoW - 8, 328), cv::Scalar(50, 55, 65), 1);
+  cv::putText(info, "EKF / MCU USB-CDC", cv::Point(8, 348), cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(90, 225, 190), 1, cv::LINE_AA);
+  if (!snap.targets.empty()) {
+    auto ex = snap.targets.front().ekf_x();
+    put_kv(368, "EKF R/W", fmt::format("{:.3f}m {:+.2f}", ex[8], ex[7]), cv::Scalar(255, 240, 120));
+  } else {
+    put_kv(368, "EKF R/W", "--", cv::Scalar(120, 125, 135));
+  }
+  put_kv(387, "RX Y/P",  fmt::format("{:+.2f}/{:+.2f}", snap.gs.yaw, snap.gs.pitch), cv::Scalar(210, 220, 230));
+  put_kv(406, "TX Y/P",  fmt::format("{:+.2f}/{:+.2f}", snap.cmd_yaw, snap.cmd_pitch), cv::Scalar(110, 240, 130));
+  put_kv(425, "MCU OUT", fmt::format("{}B m={} {}", snap.tx_mode ? 29 : 0, snap.tx_mode, snap.build_id.size() > 7 ? snap.build_id.substr(7) : snap.build_id), cv::Scalar(140, 220, 255));
+  put_kv(444, "FIRE", snap.fire_window ? "LOCKED | WIN:READY" : "LOCKED | WIN:WAIT",
+         snap.fire_window ? cv::Scalar(80, 245, 130) : cv::Scalar(100, 150, 255));
+
+  // 3. Right 3-column interactive sparkline area (G1:GIMBAL + G2:PERF + G3:AIM all visible)
+  cv::Mat plot = canvas(cv::Rect(DashboardState::kVidW + DashboardState::kInfoW, 0, DashboardState::kPlotW, DashboardState::kMainH));
+  cv::line(
+    canvas, cv::Point(DashboardState::kVidW + DashboardState::kInfoW, 0),
+    cv::Point(DashboardState::kVidW + DashboardState::kInfoW, DashboardState::kMainH),
+    cv::Scalar(50, 55, 65), 1);
+
+  cv::Rect hdr_box(6, 4, DashboardState::kPlotW - 12, 20);
+  cv::rectangle(plot, hdr_box, cv::Scalar(34, 40, 50), cv::FILLED);
+  cv::rectangle(plot, hdr_box, cv::Scalar(75, 90, 115), 1);
+  const int c0 = 6;
+  const int c1 = DashboardState::kPlotColW + 4;
+  const int c2 = DashboardState::kPlotColW * 2 + 2;
+  const int cw = DashboardState::kPlotColW - 8;
+  cv::putText(plot, "G1:GIMBAL (R=RX T=TX)", cv::Point(c0 + 4, 18), cv::FONT_HERSHEY_SIMPLEX, 0.34, cv::Scalar(120, 240, 170), 1, cv::LINE_AA);
+  cv::putText(plot, "G2:PERF (VISION)",      cv::Point(c1 + 4, 18), cv::FONT_HERSHEY_SIMPLEX, 0.34, cv::Scalar(100, 210, 255), 1, cv::LINE_AA);
+  cv::putText(plot, "G3:AIM (TRACK/EKF)",    cv::Point(c2 + 4, 18), cv::FONT_HERSHEY_SIMPLEX, 0.34, cv::Scalar(255, 200, 110), 1, cv::LINE_AA);
+  std::string sync_status = fmt::format(
+    "{} W{}",
+    st.paused ? "PAUSE" : (st.plot_offset > 0 ? fmt::format("H-{}", st.plot_offset) : "LIVE"),
+    st.plot_window);
+  int sbl = 0;
+  cv::Size ssz = cv::getTextSize(sync_status, cv::FONT_HERSHEY_SIMPLEX, 0.35, 1, &sbl);
+  cv::putText(
+    plot, sync_status, cv::Point(DashboardState::kPlotW - ssz.width - 10, 18),
+    cv::FONT_HERSHEY_SIMPLEX, 0.35,
+    (st.paused || st.plot_offset > 0) ? cv::Scalar(80, 220, 255) : cv::Scalar(110, 240, 150), 1, cv::LINE_AA);
+
+  // Column 1: G1:GIMBAL
+  draw_dual_sparkline(
+    plot, cv::Rect(c0, 28, cw, 138), st.rx_yaw_hist, st.tx_yaw_hist,
+    st.plot_offset, st.plot_window, 3.0, cv::Scalar(90, 240, 150), cv::Scalar(70, 200, 255),
+    "YAW", "R", "T", "d");
+  draw_dual_sparkline(
+    plot, cv::Rect(c0, 172, cw, 138), st.rx_pitch_hist, st.tx_pitch_hist,
+    st.plot_offset, st.plot_window, 2.0, cv::Scalar(255, 190, 80), cv::Scalar(95, 130, 255),
+    "PITCH", "R", "T", "d");
+  draw_sparkline(
+    plot, cv::Rect(c0, 316, cw, 138), st.rx_roll_hist, st.plot_offset,
+    st.plot_window, 2.0, false, cv::Scalar(235, 145, 255), "ROLL", "d");
+
+  // Column 2: G2:PERF
+  draw_sparkline(plot, cv::Rect(c1, 28,  cw, 138), st.det_hist, st.plot_offset, st.plot_window, 1.0,  false, cv::Scalar(60, 185, 255), "DETECT", "ms");
+  draw_sparkline(plot, cv::Rect(c1, 172, cw, 138), st.fps_hist, st.plot_offset, st.plot_window, 15.0, false, cv::Scalar(90, 230, 130), "FPS",    "");
+  draw_sparkline(plot, cv::Rect(c1, 316, cw, 138), st.arm_hist, st.plot_offset, st.plot_window, 2.0,  true,  cv::Scalar(255, 155, 65), "ARMORS", "");
+
+  // Column 3: G3:AIM
+  draw_sparkline(plot, cv::Rect(c2, 28,  cw, 138), st.pxerr_hist,  st.plot_offset, st.plot_window, 5.0,  true,  cv::Scalar(80, 210, 255),  "PX_ERR",  "px");
+  draw_sparkline(plot, cv::Rect(c2, 172, cw, 138), st.yawerr_hist, st.plot_offset, st.plot_window, 2.0,  false, cv::Scalar(120, 245, 160), "YAW_ERR", "d");
+  draw_sparkline(plot, cv::Rect(c2, 316, cw, 138), st.ekfw_hist,   st.plot_offset, st.plot_window, 1.0,  false, cv::Scalar(255, 190, 95),  "EKF_W",   "r");
+
+  // 4. Bottom Log Panel with Keyword Filter
+  cv::Mat log_panel = canvas(cv::Rect(0, DashboardState::kMainH, DashboardState::kTotalW, DashboardState::kLogH));
+  cv::rectangle(log_panel, cv::Rect(0, 0, DashboardState::kTotalW, DashboardState::kLogH), cv::Scalar(12, 14, 18), cv::FILLED);
+  cv::line(log_panel, cv::Point(0, 0), cv::Point(DashboardState::kTotalW, 0), cv::Scalar(65, 75, 90), 1);
+
+  // Toolbar (top 26px of log panel)
+  cv::rectangle(log_panel, cv::Rect(0, 1, DashboardState::kTotalW, 25), cv::Scalar(24, 28, 35), cv::FILLED);
+  cv::line(log_panel, cv::Point(0, 26), cv::Point(DashboardState::kTotalW, 26), cv::Scalar(48, 54, 65), 1);
+
+  // Filter input box
+  cv::Rect fbox(8, 4, 270, 19);
+  cv::rectangle(
+    log_panel, fbox, st.editing_filter ? cv::Scalar(35, 52, 72) : cv::Scalar(16, 19, 24), cv::FILLED);
+  cv::rectangle(
+    log_panel, fbox, st.editing_filter ? cv::Scalar(90, 210, 255) : cv::Scalar(65, 72, 85), 1);
+  std::string ftext = st.editing_filter
+                        ? fmt::format("FILTER: {}_", st.log_filter)
+                        : fmt::format("FILTER: {}", st.log_filter.empty() ? "(ALL - press /)" : st.log_filter);
+  cv::putText(
+    log_panel, ftext, cv::Point(fbox.x + 6, fbox.y + 14), cv::FONT_HERSHEY_SIMPLEX, 0.37,
+    st.editing_filter ? cv::Scalar(120, 235, 255) : cv::Scalar(200, 210, 225), 1, cv::LINE_AA);
+
+  // Clickable preset filter chips
+  static const std::vector<std::pair<std::string, std::string>> kPresets = {
+    {"ALL", ""}, {"TIMING", "TIMING"}, {"TARGET", "TARGET"}, {"TX", "TX"},
+    {"EKF", "EKF"}, {"WARN", "WARN"}, {"DROP", "DROP"}};
+  st.chips.clear();
+  int cx = 286;
+  for (const auto & pr : kPresets) {
+    int cw = static_cast<int>(pr.first.size()) * 7 + 12;
+    cv::Rect local_r(cx, 4, cw, 19);
+    const bool active = (to_lower_ascii(st.log_filter) == to_lower_ascii(pr.second));
+    cv::rectangle(
+      log_panel, local_r, active ? cv::Scalar(55, 115, 165) : cv::Scalar(34, 38, 46), cv::FILLED);
+    cv::rectangle(
+      log_panel, local_r, active ? cv::Scalar(110, 220, 255) : cv::Scalar(62, 68, 80), 1);
+    cv::putText(
+      log_panel, pr.first, cv::Point(cx + 6, 17), cv::FONT_HERSHEY_SIMPLEX, 0.34,
+      active ? cv::Scalar(255, 255, 255) : cv::Scalar(175, 185, 200), 1, cv::LINE_AA);
+    st.chips.push_back(DashboardState::ChipBtn{
+      cv::Rect(cx, DashboardState::kMainH + 4, cw, 19), pr.first, pr.second});
+    cx += cw + 4;
+  }
+
+  // Filter logs & render lines
+  auto all_logs = g_ui_log.snapshot();
+  std::vector<UiLogEntry> filtered;
+  filtered.reserve(all_logs.size());
+  for (const auto & e : all_logs) {
+    if (match_log_filter(e.text, st.log_filter)) filtered.push_back(e);
+  }
+
+  // Right side stats & key hints
+  std::string hint = fmt::format(
+    "{}/{} | [/]filter [c]clear [a/d/drag/wheel]scrub-all-9 [p]pause [r]live", filtered.size(), all_logs.size());
+  cv::putText(
+    log_panel, hint, cv::Point(cx + 6, 17), cv::FONT_HERSHEY_SIMPLEX, 0.34,
+    cv::Scalar(145, 160, 175), 1, cv::LINE_AA);
+
+  constexpr int kMaxLines = 10;
+  const int max_scroll = std::max(0, static_cast<int>(filtered.size()) - kMaxLines);
+  st.log_scroll = std::clamp(st.log_scroll, 0, max_scroll);
+  const int end_i = static_cast<int>(filtered.size()) - st.log_scroll;
+  const int start_i = std::max(0, end_i - kMaxLines);
+
+  int ly = 41;
+  for (int i = start_i; i < end_i; ++i) {
+    std::string line = filtered[i].text;
+    if (line.size() > 200) line = line.substr(0, 197) + "...";
+    cv::putText(
+      log_panel, line, cv::Point(10, ly), cv::FONT_HERSHEY_SIMPLEX, 0.38, filtered[i].color, 1,
+      cv::LINE_AA);
+    ly += 16;
+  }
+
+  if (filtered.empty()) {
+    cv::putText(
+      log_panel, "(No logs matching filter - press 'c' to clear or '/' to edit)",
+      cv::Point(10, 56), cv::FONT_HERSHEY_SIMPLEX, 0.40, cv::Scalar(115, 125, 140), 1, cv::LINE_AA);
+  }
+
+  cv::imshow("sp25_usbcdc_view", canvas);
 }
 
 int main(int argc, char * argv[])
@@ -551,7 +1163,7 @@ int main(int argc, char * argv[])
         double box_pitch = plan.target_pitch;
         if (have_box) {
           double bspd = gs.bullet_speed;
-          if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
+          if (bspd < 10.0 || bspd > 30.0) bspd = 24.0;
           const double horiz = box_xyz.head<2>().norm();
           tools::Trajectory bullet_traj(bspd, horiz, box_xyz.z());
           if (!bullet_traj.unsolvable) {
@@ -562,10 +1174,12 @@ int main(int argc, char * argv[])
 
         // Variable-speed anti-gyro strategy:
         // Low |w| -> actively chase predicted plate (small yaw moves crisply).
-        // High |w| -> smoothly blend onto predicted center impact point so bullets hit flat without sawtooth lag.
+        // High |w| -> lock BOTH yaw and pitch onto the fixed center front-plate impact point
+        //             (no sawtooth wobble; fire timing gated by plate-arrival window).
         double spin_blend = 0.0;
         double yaw_target = plan.target_yaw;
         double pitch_target = box_pitch;
+        bool fire_window = false;
         const char * regime_name = decision.name;
         if (decision.move_yaw && item.target.has_value()) {
           const double abs_w = std::abs(ctrl_in.yaw_rate);
@@ -573,29 +1187,55 @@ int main(int argc, char * argv[])
           if (spin_blend > 0.0) {
             const auto ekf_x = item.target->ekf_x();
             double bspd = gs.bullet_speed;
-            if (bspd < 10.0 || bspd > 25.0) bspd = 22.0;
+            if (bspd < 10.0 || bspd > 30.0) bspd = 24.0;
             const double cx0 = ekf_x[0];
             const double cy0 = ekf_x[2];
-            const double horiz_c = std::hypot(cx0, cy0);
-            double t_fly = (horiz_c > 0.1) ? (horiz_c / bspd) : 0.0;
-            tools::Trajectory c_traj(bspd, horiz_c, ekf_x[4]);
-            if (!c_traj.unsolvable) t_fly = c_traj.fly_time;
+            const double r_front = std::clamp(ekf_x[8] + 0.5 * ekf_x[9], 0.15, 0.35);
+            const double hit_z = ekf_x[4] + 0.5 * ekf_x[10];
+            const double hit_horiz0 = std::max(0.25, std::hypot(cx0, cy0) - r_front);
+            double t_fly = hit_horiz0 / bspd;
+            tools::Trajectory c_traj0(bspd, hit_horiz0, hit_z);
+            if (!c_traj0.unsolvable) t_fly = c_traj0.fly_time;
             const double t_lead = t_fly + delay;
             const double pred_cx = cx0 + ekf_x[1] * t_lead;
             const double pred_cy = cy0 + ekf_x[3] * t_lead;
+            const double hit_horiz = std::max(0.25, std::hypot(pred_cx, pred_cy) - r_front);
             const double center_yaw = tools::limit_rad(std::atan2(pred_cy, pred_cx) + yaw_offset);
+            double center_pitch = plan.target_pitch;
+            tools::Trajectory hit_traj(bspd, hit_horiz, hit_z);
+            if (!hit_traj.unsolvable) {
+              center_pitch = -hit_traj.pitch - pitch_offset;
+            }
             const double cw = spin_blend * high_speed_center_weight;
             yaw_target =
               tools::limit_rad(plan.target_yaw + cw * tools::limit_rad(center_yaw - plan.target_yaw));
-            pitch_target = box_pitch + spin_blend * (plan.target_pitch - box_pitch);
+            pitch_target = box_pitch + cw * (center_pitch - box_pitch);
+
+            // Compute high-speed spin fire timing window (display-only while fire is locked):
+            // Ready when any armor will be facing front (|delta| < 14 deg) at impact and gun is aligned (< 2 deg).
+            const double pred_center_dir = std::atan2(pred_cy, pred_cx);
+            const double pred_a0 = ekf_x[6] + ekf_x[7] * t_lead;
+            double min_impact_delta = 1e9;
+            for (int k = 0; k < 4; ++k) {
+              const double ak = tools::limit_rad(pred_a0 + k * (CV_PI * 0.5));
+              min_impact_delta =
+                std::min(min_impact_delta, std::abs(tools::limit_rad(ak - pred_center_dir)));
+            }
+            const double aim_y_err = std::abs(tools::limit_rad(center_yaw - gs.yaw));
+            fire_window = (min_impact_delta < 14.0 / 57.3) && (aim_y_err < 2.0 / 57.3);
+          } else {
+            fire_window = plan.fire && (std::abs(tools::limit_rad(yaw_target - gs.yaw)) < 2.5 / 57.3);
           }
           if (spin_blend < 0.15) regime_name = "FOLLOW_LOW";
-          else if (spin_blend > 0.85) regime_name = "CENTER_HIGH";
+          else if (spin_blend > 0.85) regime_name = "CENTER_LOCK";
           else regime_name = "SPIN_BLEND";
         }
         const double eff_yaw_alpha = yaw_alpha + spin_blend * (yaw_alpha_high - yaw_alpha);
         const double eff_yaw_step =
           yaw_max_step_rad + spin_blend * (yaw_max_step_high - yaw_max_step_rad);
+        const double eff_yaw_dz = yaw_deadzone_rad + spin_blend * (0.0065 - yaw_deadzone_rad);
+        const double eff_pitch_alpha = pitch_alpha + spin_blend * (0.20 - pitch_alpha);
+        const double eff_pitch_step = pitch_max_step_rad + spin_blend * (0.008 - pitch_max_step_rad);
 
         double yaw_cmd = yaw_target;
         double yaw_vel = 0.0;
@@ -604,7 +1244,7 @@ int main(int argc, char * argv[])
           const double dt_safe = std::max(send_dt, 0.005);
           const double prev_yaw = sent_yaw;
           const double err = tools::limit_rad(yaw_target - prev_yaw);
-          if (std::abs(err) < yaw_deadzone_rad) {
+          if (std::abs(err) < eff_yaw_dz) {
             yaw_cmd = prev_yaw;
             yaw_vel = 0.0;
           } else {
@@ -633,7 +1273,7 @@ int main(int argc, char * argv[])
             pitch_vel = 0.0;
           } else {
             const double step =
-              std::clamp(err * pitch_alpha, -pitch_max_step_rad, pitch_max_step_rad);
+              std::clamp(err * eff_pitch_alpha, -eff_pitch_step, eff_pitch_step);
             pitch_cmd = sent_pitch + step;
             pitch_vel = std::clamp(
               (1.0 - pitch_vel_lpf) * sent_pitch_vel + pitch_vel_lpf * (step / dt_safe),
@@ -655,6 +1295,7 @@ int main(int argc, char * argv[])
         next.cmd_yaw = static_cast<float>(yaw_cmd);
         next.cmd_pitch = static_cast<float>(pitch_cmd);
         next.ctrl_name = regime_name;
+        next.fire_window = fire_window;
         next.cmd_pitch_vel = static_cast<float>(pitch_vel);
         next.cmd_pitch_acc = static_cast<float>(pitch_acc);
         next.ref_yaw = static_cast<float>(box_yaw);
@@ -702,6 +1343,9 @@ int main(int argc, char * argv[])
   });
 
   auto detect_thread = std::thread([&]() {
+    auto_aim::ArmorName last_valid_name = auto_aim::ArmorName::three;
+    auto last_valid_name_ts = std::chrono::steady_clock::now();
+    bool have_valid_name = false;
     while (!quit && !exiter.exit()) {
       CapturedFrame frame = capture_queue.pop();
       if (frame.img.empty()) break;
@@ -732,6 +1376,16 @@ int main(int argc, char * argv[])
             cv::warpPerspective(detected.img, warp, M, cv::Size(32, 32));
             armor.pattern = warp;
             classifier->classify(armor);
+            if (armor.name != auto_aim::ArmorName::not_armor && armor.confidence >= 0.50) {
+              last_valid_name = armor.name;
+              last_valid_name_ts = frame.t;
+              have_valid_name = true;
+            } else if (
+              armor.name == auto_aim::ArmorName::not_armor && have_valid_name &&
+              tools::delta_time(frame.t, last_valid_name_ts) <= 2.0) {
+              // Prevent oblique-view classifier flicker into not_armor from breaking tracker/EKF continuity
+              armor.name = last_valid_name;
+            }
           }
           if (detected.armors.size() > 2) {
             detected.armors.sort([](const auto_aim::Armor & a, const auto_aim::Armor & b) {
@@ -756,25 +1410,89 @@ int main(int argc, char * argv[])
   if (enable_debug_view) {
     draw_thread = std::thread([&]() {
       auto_aim::Solver draw_solver(config_path);
+      DashboardState dash;
+      if (const char * env_f = std::getenv("SP25_LOG_FILTER"); env_f && *env_f) {
+        dash.log_filter = env_f;
+      }
+      cv::namedWindow("sp25_usbcdc_view", cv::WINDOW_AUTOSIZE);
+      cv::setMouseCallback("sp25_usbcdc_view", on_dashboard_mouse, &dash);
+      g_ui_log.push("SYS", fmt::format("Dashboard ready build={} (press / to filter logs)", kBuildId), cv::Scalar(120, 220, 255));
+
+      static const std::vector<std::string> kPresetFilters = {
+        "", "TIMING", "TARGET", "TX", "EKF", "WARN", "DROP"};
+
       uint64_t drawn_seq = 0;
+      ViewSnapshot last_snap;
+      bool have_snap = false;
       while (!quit && !exiter.exit()) {
-        ViewSnapshot snap;
+        bool got_new = false;
         {
           std::unique_lock<std::mutex> lock(view_mutex);
-          view_cv.wait_for(lock, 20ms, [&] { return quit.load() || view_seq != drawn_seq; });
+          view_cv.wait_for(lock, 25ms, [&] { return quit.load() || view_seq != drawn_seq; });
           if (quit || exiter.exit()) break;
-          if (!view_ready || view_seq == drawn_seq) continue;
-          snap = latest_view;
-          drawn_seq = view_seq;
+          if (view_ready && view_seq != drawn_seq) {
+            last_snap = latest_view;
+            drawn_seq = view_seq;
+            have_snap = true;
+            got_new = true;
+          }
         }
-        const auto draw_start = std::chrono::steady_clock::now();
-        draw_debug_view(snap, draw_solver, gimbal.str(snap.mode));
-        last_draw_ms_atomic.store(
-          tools::delta_time(std::chrono::steady_clock::now(), draw_start) * 1e3);
-        if (cv::waitKey(1) == 'q') {
+        if (have_snap) {
+          const auto draw_start = std::chrono::steady_clock::now();
+          draw_debug_view(last_snap, draw_solver, gimbal.str(last_snap.mode), dash);
+          if (got_new) {
+            last_draw_ms_atomic.store(
+              tools::delta_time(std::chrono::steady_clock::now(), draw_start) * 1e3);
+          }
+        }
+        int key = cv::waitKey(1);
+        if (key < 0) continue;
+        key &= 0xFF;
+        if (dash.editing_filter) {
+          if (key == 27 || key == 13 || key == 10) {
+            dash.editing_filter = false;
+          } else if (key == 8 || key == 127) {
+            if (!dash.log_filter.empty()) dash.log_filter.pop_back();
+            dash.log_scroll = 0;
+          } else if (key >= 32 && key <= 126) {
+            dash.log_filter.push_back(static_cast<char>(key));
+            dash.log_scroll = 0;
+          }
+          continue;
+        }
+        if (key == 'q') {
           quit = true;
           view_cv.notify_all();
           break;
+        } else if (key == '/') {
+          dash.editing_filter = true;
+        } else if (key == 'c') {
+          dash.log_filter.clear();
+          dash.log_scroll = 0;
+        } else if (key == 'f') {
+          dash.preset_idx = (dash.preset_idx + 1) % static_cast<int>(kPresetFilters.size());
+          dash.log_filter = kPresetFilters[dash.preset_idx];
+          dash.log_scroll = 0;
+        } else if (key == 'g') {
+          dash.plot_group = (dash.plot_group + 1) % 3;
+        } else if (key == 'p') {
+          dash.paused = !dash.paused;
+        } else if (key == 'r') {
+          dash.paused = false;
+          dash.plot_offset = 0;
+          dash.log_scroll = 0;
+        } else if (key == 'a' || key == '[') {
+          dash.plot_offset += 10;
+          dash.clamp_plot();
+        } else if (key == 'd' || key == ']') {
+          dash.plot_offset -= 10;
+          dash.clamp_plot();
+        } else if (key == '-') {
+          dash.plot_window += 15;
+          dash.clamp_plot();
+        } else if (key == '=' || key == '+') {
+          dash.plot_window -= 15;
+          dash.clamp_plot();
         }
       }
     });
@@ -792,6 +1510,7 @@ int main(int argc, char * argv[])
     mode = gimbal.mode();
     if (last_mode != mode) {
       tools::logger()->info("Switch to {}", gimbal.str(mode));
+      g_ui_log.push("MODE", fmt::format("Switch to {}", gimbal.str(mode)), cv::Scalar(110, 235, 255));
       last_mode = mode.load();
     }
 
@@ -922,6 +1641,7 @@ int main(int argc, char * argv[])
       snap.plan_id = plan_copy.plan_id;
       snap.yaw_err = plan_copy.yaw_err;
       snap.ctrl_name = plan_copy.ctrl_name;
+      snap.fire_window = plan_copy.fire_window;
       snap.px_dx = px_dx;
       snap.px_dy = px_dy;
       snap.seq = frame_seq;
@@ -938,17 +1658,89 @@ int main(int argc, char * argv[])
       view_cv.notify_one();
     }
 
+    // Event-driven UI logs (TARGET / DROP / WARN / TX / EKF)
+    static bool prev_has_tgt = false;
+    static int prev_tgt_id = -1;
+    static auto last_tx_log = std::chrono::steady_clock::now();
+    static auto last_warn_log = std::chrono::steady_clock::now();
+    const bool has_tgt = !targets.empty();
+    if (has_tgt && (!prev_has_tgt || obs_id != prev_tgt_id)) {
+      std::string cls_s = "none";
+      double conf = 0.0;
+      double rng = 0.0;
+      if (!detected.armors.empty()) {
+        const auto & a = detected.armors.front();
+        cls_s = fmt::format("{} {}", auto_aim::COLORS[a.color], auto_aim::ARMOR_NAMES[a.name]);
+        conf = a.confidence * 100.0;
+        rng = a.xyz_in_gimbal.norm();
+      }
+      g_ui_log.push(
+        "TARGET",
+        fmt::format("{} id={} conf={:.0f}% dist={:.2f}m armors={}", cls_s, obs_id, conf, rng, detected.armors.size()),
+        cv::Scalar(100, 240, 140));
+    } else if (!has_tgt && prev_has_tgt) {
+      g_ui_log.push(
+        "DROP",
+        fmt::format("Target lost (LB={} Armors={})", detected.lightbars.size(), detected.armors.size()),
+        cv::Scalar(90, 145, 255));
+    }
+    prev_has_tgt = has_tgt;
+    prev_tgt_id = obs_id;
+
+    if (tools::delta_time(loop_now, last_warn_log) >= 0.5) {
+      if (px_err > 15.0) {
+        g_ui_log.push("WARN", fmt::format("High reprojection px_err={:.1f}px (dx={:+.1f} dy={:+.1f})", px_err, px_dx, px_dy), cv::Scalar(80, 165, 255));
+        last_warn_log = loop_now;
+      } else if (timing.detect_ms > 8.0) {
+        g_ui_log.push("WARN", fmt::format("Detect latency spike {:.1f}ms (LB={})", timing.detect_ms, detected.lightbars.size()), cv::Scalar(80, 165, 255));
+        last_warn_log = loop_now;
+      }
+    }
+
+    if (tools::delta_time(loop_now, last_tx_log) >= 0.5) {
+      PlanSnapshot pcopy;
+      {
+        std::lock_guard<std::mutex> lock(plan_mutex);
+        pcopy = plan_snap;
+      }
+      g_ui_log.push(
+        "TX",
+        fmt::format(
+          "mode={} ctrl={} rx=({:+.2f},{:+.2f}) tx=({:+.2f},{:+.2f}) yaw_err={:+.2f}deg",
+          pcopy.tx_mode, pcopy.ctrl_name, gs.yaw, gs.pitch, pcopy.cmd_yaw, pcopy.cmd_pitch,
+          pcopy.yaw_err * 57.2957795),
+        cv::Scalar(130, 235, 195));
+      last_tx_log = loop_now;
+    }
+
     if (enable_timing_log && tools::delta_time(loop_now, last_log) >= 1.0) {
+      const auto outliers = tracker.take_outlier_rejects();
       tools::logger()->info(
         "[timing] fps={:.1f} cap={:.1f} pose={:.1f} det={:.1f} trk={:.1f} ctrl={:.1f} draw={:.1f} "
         "e2e={:.1f}ms delay={:.0f}ms LB={} Armors={} Tgt={} px_err={:.1f} dx={:.1f} dy={:.1f} "
         "out={} reject(a/m/r/s/e/y/d/o/n)={}/{}/{}/{}/{}/{}/{}/{}/{} build={} async=1",
         fps, timing.capture_ms, timing.pose_ms, timing.detect_ms, timing.track_ms, timing.ctrl_ms,
         timing.draw_ms, timing.e2e_ms, delay_s * 1e3, detected.lightbars.size(), detected.armors.size(),
-        targets.size(), px_err, px_dx, px_dy, tracker.take_outlier_rejects(), detected.rejects.angle,
+        targets.size(), px_err, px_dx, px_dy, outliers, detected.rejects.angle,
         detected.rejects.middle, detected.rejects.ratio, detected.rejects.side, detected.rejects.rect,
         detected.rejects.ydiff, detected.rejects.dup, detected.rejects.overlap, detected.rejects.span,
         kBuildId);
+      g_ui_log.push(
+        "TIMING",
+        fmt::format(
+          "fps={:.1f} det={:.1f}ms e2e={:.1f}ms dly={:.0f}ms LB={} A={} T={} err={:.1f}px out={}",
+          fps, timing.detect_ms, timing.e2e_ms, delay_s * 1e3, detected.lightbars.size(),
+          detected.armors.size(), targets.size(), px_err, outliers),
+        cv::Scalar(205, 212, 222));
+      if (!targets.empty()) {
+        auto ex = targets.front().ekf_x();
+        g_ui_log.push(
+          "EKF",
+          fmt::format(
+            "r={:.3f}m w={:+.2f}rad/s xyz=({:+.2f},{:+.2f},{:+.2f}) id={}",
+            ex[8], ex[7], ex[0], ex[2], ex[4], obs_id),
+          cv::Scalar(255, 235, 130));
+      }
       last_log = loop_now;
     }
   }
